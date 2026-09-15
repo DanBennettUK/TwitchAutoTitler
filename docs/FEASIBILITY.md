@@ -19,7 +19,7 @@ Test date: 2026-09-15 (Europe/Amsterdam; UTC timestamps are retained below).
 | OBS executable | `C:\Program Files\obs-studio\bin\64bit\obs64.exe` |
 | OBS installed version | `32.2.1` (local host inspection) |
 | OBS process at probe time | Not running |
-| OBS default endpoint | Not tested because OBS was stopped |
+| OBS default endpoint | Read-only connection attempted at `ws://127.0.0.1:4455`; unavailable because OBS was stopped |
 
 The probe project is [tools/M0Probe/M0Probe.csproj](../tools/M0Probe/M0Probe.csproj). It targets `net10.0` so the read-only Windows P/Invoke code can compile with the workspace SDK even when the Windows SDK lookup path is restricted. It does not add a package dependency.
 
@@ -55,9 +55,24 @@ This is not the required two-game proof. No two actual games were running during
 ### Observed
 
 - OBS Studio 32.2.1 is installed at the path above.
-- OBS was not running during this turn, so the local WebSocket endpoint could not provide a `Hello` message. No OBS password was read, inferred, or stored.
+- A read-only OBS WebSocket 5 client is implemented in [tools/M0Probe/ObsWebSocketProbe.cs](../tools/M0Probe/ObsWebSocketProbe.cs) and wired to `M0Probe obs`. It uses the built-in .NET `ClientWebSocket`, sends only `Identify` and read-only requests (`GetVersion`, `GetStreamStatus`, `GetCurrentProgramScene`, and `GetStudioModeEnabled`), and closes after the snapshot. It accepts an endpoint/password only through explicit command arguments or `OBS_WEBSOCKET_URL`/`OBS_WEBSOCKET_PASSWORD`; its output omits the URL, password, scene names, request IDs and protocol error text.
+- OBS was not running during this turn, so the local WebSocket endpoint could not provide a `Hello` message. The probe was built with zero warnings and errors and run at `2026-09-15T14:26:39Z` using the default endpoint without a password and two bounded attempts:
+
+  ```text
+  probe=obs-websocket-read-only
+  endpointScope=loopback endpointPort=4455
+  attempts=2 passwordProvided=False
+  attempt=1 outcome=unavailable
+  reconnect=retrying
+  reconnectAttempt=2
+  attempt=2 outcome=unavailable
+  outcome=unavailable
+  snapshot=not-available
+  ```
+
+  This is an observed stopped-endpoint/unavailable result, not a successful OBS handshake. No OBS password was read from the host, inferred, printed, or stored, and no OBS profile, scene, source, capture target or stream state was changed.
 - Consequently there is no runtime evidence yet for authentication, `GetVersion`, scene/program snapshot, streaming state, stream events, reconnect, capture hints, nested scenes, or Studio Mode preview/program separation.
-- No OBS profile, scene, source, capture target, or stream state was changed.
+- The bounded reconnect retry path was exercised against the stopped endpoint, but a live disconnect/reconnect remains unproven.
 
 ### Researched
 
@@ -99,7 +114,7 @@ The [Discord RPC documentation](https://docs.discord.com/developers/topics/rpc) 
 | Normal-user process enumeration and identity | Partial pass | `M0Probe` built; ordinary and protected fixtures exercised |
 | Foreground process identification | Partial pass | Desktop foreground resolved outside sandbox; unavailable in non-interactive runner |
 | Two actual games | Pending | No games were running during this record |
-| OBS authentication/snapshot/events/reconnect | Blocked | OBS installed but stopped; no WebSocket session |
+| OBS authentication/snapshot/events/reconnect | Blocked | Read-only probe built and stopped-endpoint result observed; no live WebSocket session |
 | OBS capture hints/nested/Studio Mode | Pending | Requires controlled OBS fixture |
 | Twitch public-client sign-in/refresh/validation | Blocked | No public Client ID or authorization supplied |
 | Live category update/readback | Not attempted | Explicit test authorization and safe restore procedure are still required |

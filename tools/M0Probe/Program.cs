@@ -10,6 +10,7 @@ internal static class Program
         return command switch
         {
             "processes" or "process" => RunProcessProbe(args.Skip(1).ToArray()),
+            "obs" => ObsProbeRunner.Run(args.Skip(1).ToArray()),
             "help" or "--help" or "-h" => PrintHelp(),
             _ => PrintHelp()
         };
@@ -32,6 +33,8 @@ internal static class Program
     {
         Console.WriteLine("M0Probe processes [--process executable-name]...");
         Console.WriteLine("Outputs aggregate process/foreground evidence without process lists or window titles.");
+        Console.WriteLine("M0Probe obs [--endpoint ws://127.0.0.1:4455] [--password <password>] [--attempts <count>]");
+        Console.WriteLine("Runs a read-only OBS WebSocket 5 handshake and status snapshot; secrets and endpoint details are never printed.");
         return 0;
     }
 }
