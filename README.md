@@ -2,12 +2,14 @@
 
 A Windows companion for OBS that will keep Twitch's game category aligned with the selected game, with exclusions, priorities and manual controls.
 
-**Status:** M1 deterministic engine and preview UI checkpoint accepted. Live OBS/Twitch integration is not enabled.
+**Status:** M1 deterministic engine and preview UI checkpoint accepted; an M2-safe Twitch client foundation is reviewed. Live OBS/Twitch integration is not enabled.
 
 - [Approved plan](docs/PLAN.md)
 - [Acceptance record](docs/ACCEPTANCE.md)
 - [Read-only Windows probe](tools/M0Probe/README.md)
 - [M0 feasibility record](docs/FEASIBILITY.md)
+
+The Twitch foundation is intentionally not wired into the preview app. It has no credentials and performs no live requests until the M0 integration gates and the M2 coordinator safety review are complete.
 
 ## Development prerequisites
 

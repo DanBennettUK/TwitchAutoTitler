@@ -6,7 +6,8 @@ The approved specification is [PLAN.md](PLAN.md). This file records orchestrator
 
 - M0: partial evidence accepted. SDK 10.0.401; Windows build 26100 x64; OBS 32.2.1 installed but not running. Two-game, OBS and Twitch live checks remain pending.
 - M1: accepted as a deterministic core and synthetic preview checkpoint. No live provider writes are included.
-- M2–M4: not accepted.
+- M2: safe Twitch client foundation reviewed, but the milestone is not accepted. No live authentication, read, or write was performed; coordinator/application integration, secure DPAPI storage, live gates, readback and retry behavior remain pending.
+- M3–M4: not accepted.
 - Twitch developer application and user sign-in: pending.
 - Live Twitch mutation: not performed.
 - Remote repository: not configured; commits are local.
@@ -59,3 +60,15 @@ M1 can proceed independently with simulated observations. This does not accept t
 - The WPF app could not be launched from its apphost on this host because the system does not have the .NET 10 runtime; launching the same built DLL with the workspace .NET 10 SDK worked. Packaging/runtime installation is a later release concern.
 
 M1 is accepted for the core and synthetic preview scope. It does not satisfy the M0 two-game, OBS or Twitch runtime gates and does not authorize M2 live writes.
+
+## M2-safe Twitch foundation review — 15 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --no-restore`): succeeded with zero warnings/errors, including WPF, Core, tests and M0Probe.
+- Core test run: 40 passed, 0 failed, 0 skipped.
+- Added public-client Device Code request/exchange, token validation with client and `channel:manage:broadcast` scope checks, refresh-token rotation preservation and serialized refresh coordination.
+- Added read-only category search, channel/live reads, typed HTTP status/rate-limit errors, and an explicit category writer whose request body contains only `game_id`.
+- Fake HTTP tests cover missing-client no-network guards, OAuth request shape, refresh rotation, concurrent refresh coalescing, 401/403/429/5xx handling, category search, channel/live reads, OAuth message errors and update request shape.
+- `ITwitchTokenStore` is only a contract at this stage. DPAPI-backed atomic storage, application wiring, live gates, readback, bounded retries and real Twitch authorization remain unimplemented or unverified.
+- No Twitch credentials were supplied or stored. No live Twitch request or category mutation was made.
+
+This checkpoint is code-level evidence only. M0 remains blocked on a controlled public-client sign-in and OBS/runtime proof; M2 remains unaccepted until its coordinator and live-write gates are exercised safely.
