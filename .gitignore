@@ -1,0 +1,11 @@
+.tools/
+**/bin/
+**/obj/
+.vs/
+TestResults/
+artifacts/
+*.user
+*.suo
+.env
+.env.*
+!.env.example
