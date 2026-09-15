@@ -1,6 +1,6 @@
 # TwitchAutoTitler — implementation plan
 
-Status: approved 15 September 2026; M0 feasibility work started with Luna (max reasoning). Runtime integration gates remain pending until demonstrated.
+Status: approved 15 September 2026; M1 deterministic engine and synthetic preview checkpoint accepted with Luna (max reasoning). M0 runtime integration gates remain pending until demonstrated.
 
 ## 1. Product decision
 
@@ -177,7 +177,7 @@ Fresh-machine launch/setup, sleep/resume, expired authorization, configuration m
 
 ## 9. Luna handoff and orchestration
 
-The user approved the plan on 15 September 2026. Luna (max reasoning) owns implementation; the root assistant orchestrates and reviews milestones.
+The user approved the plan on 15 September 2026. Luna (max reasoning) owns implementation; the root assistant orchestrates and reviews milestones. M1 is accepted as a synthetic/core checkpoint; M0 live integration evidence is still required before M2 writes.
 
 - Builder: Luna with **max** reasoning, as requested by the user.
 - Orchestrator: current assistant, responsible for scope, milestone gates, independent review and acceptance evidence.

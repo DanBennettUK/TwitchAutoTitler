@@ -5,7 +5,8 @@ The approved specification is [PLAN.md](PLAN.md). This file records orchestrator
 ## Current status
 
 - M0: partial evidence accepted. SDK 10.0.401; Windows build 26100 x64; OBS 32.2.1 installed but not running. Two-game, OBS and Twitch live checks remain pending.
-- M1–M4: not accepted.
+- M1: accepted as a deterministic core and synthetic preview checkpoint. No live provider writes are included.
+- M2–M4: not accepted.
 - Twitch developer application and user sign-in: pending.
 - Live Twitch mutation: not performed.
 - Remote repository: not configured; commits are local.
@@ -48,3 +49,13 @@ Record commands and results for each accepted code stage. Label fixture-based te
 - OBS was absent from running processes. No stream was started, credentials collected or Twitch mutation made.
 
 M1 can proceed independently with simulated observations. This does not accept the full M0 integration gate.
+
+## M1 deterministic engine and preview review — 15 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln`): succeeded with zero warnings/errors. Projects built: Core, WPF preview, tests and M0Probe.
+- `dotnet test tests/TwitchAutoTitler.Tests/TwitchAutoTitler.Tests.csproj --no-build --no-restore`: 22 passed, 0 failed, 0 skipped.
+- Tests cover candidate stability across fresh samples, process restart and scene changes, foreground/priority/blacklist selection, category deduplication, unmapped-browser retention, ambiguous capture, preview-versus-program evidence, hidden parent visibility, safety gates, manual hold, pin and scene precedence, stale/future observations, unknown mappings and session-pin persistence.
+- Interactive Windows smoke check: the WPF preview displayed explicit disconnected provider states and a `PREVIEW ONLY` warning. Evaluating the labeled synthetic sample displayed `Pending` / `CandidateStability` with the 15-second timer and stated that no provider or Twitch request was made.
+- The WPF app could not be launched from its apphost on this host because the system does not have the .NET 10 runtime; launching the same built DLL with the workspace .NET 10 SDK worked. Packaging/runtime installation is a later release concern.
+
+M1 is accepted for the core and synthetic preview scope. It does not satisfy the M0 two-game, OBS or Twitch runtime gates and does not authorize M2 live writes.

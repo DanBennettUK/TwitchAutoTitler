@@ -1,0 +1,12 @@
+<Application x:Class="TwitchAutoTitler.App.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             StartupUri="MainWindow.xaml">
+    <Application.Resources>
+        <SolidColorBrush x:Key="PanelBrush" Color="#1F2937" />
+        <SolidColorBrush x:Key="PageBrush" Color="#111827" />
+        <SolidColorBrush x:Key="TextBrush" Color="#F9FAFB" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#CBD5E1" />
+        <SolidColorBrush x:Key="AccentBrush" Color="#A78BFA" />
+    </Application.Resources>
+</Application>

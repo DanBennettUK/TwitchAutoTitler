@@ -2,11 +2,12 @@
 
 A Windows companion for OBS that will keep Twitch's game category aligned with the selected game, with exclusions, priorities and manual controls.
 
-**Status:** feasibility work in progress. This is not yet a usable streaming app.
+**Status:** M1 deterministic engine and preview UI checkpoint accepted. Live OBS/Twitch integration is not enabled.
 
 - [Approved plan](docs/PLAN.md)
 - [Acceptance record](docs/ACCEPTANCE.md)
 - [Read-only Windows probe](tools/M0Probe/README.md)
+- [M0 feasibility record](docs/FEASIBILITY.md)
 
 ## Development prerequisites
 
@@ -30,3 +31,21 @@ The SDK and build outputs are not committed. On another machine, install the mat
 ## Runtime verification
 
 Synthetic tests do not establish that a real game, OBS configuration or Twitch account works. Live integration evidence is tracked separately. No live category mutation has been performed during initial setup.
+
+## M1 build and test
+
+The solution is [TwitchAutoTitler.sln](TwitchAutoTitler.sln). Build the cross-platform core and run its tests with the workspace SDK:
+
+```powershell
+& ./.tools/dotnet/dotnet.exe restore TwitchAutoTitler.sln --configfile NuGet.Config
+& ./.tools/dotnet/dotnet.exe build src/TwitchAutoTitler.Core/TwitchAutoTitler.Core.csproj --no-restore
+& ./.tools/dotnet/dotnet.exe test tests/TwitchAutoTitler.Tests/TwitchAutoTitler.Tests.csproj --no-restore
+```
+
+The WPF preview project targets `net10.0-windows` and may require an unrestricted Windows SDK lookup during build:
+
+```powershell
+& ./.tools/dotnet/dotnet.exe build src/TwitchAutoTitler.App/TwitchAutoTitler.App.csproj --no-restore
+```
+
+The preview window labels all sample input as synthetic and never authenticates, persists fixture mappings, or writes to Twitch.
