@@ -127,7 +127,7 @@ public sealed record AppRuntime(
         _loop = new AutomationLoop(
             new AutomationRuntime(
                 new WindowsProcessObservationProvider(),
-                new StubObsProvider(),
+                new ObsObservationAdapter(),
                 TwitchAdapter,
                 Coordinator),
             Session,

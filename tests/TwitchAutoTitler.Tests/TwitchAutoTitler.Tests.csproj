@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -17,5 +17,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/TwitchAutoTitler.Core/TwitchAutoTitler.Core.csproj" />
+    <ProjectReference Include="../../src/TwitchAutoTitler.Infrastructure/TwitchAutoTitler.Infrastructure.csproj" />
   </ItemGroup>
 </Project>
