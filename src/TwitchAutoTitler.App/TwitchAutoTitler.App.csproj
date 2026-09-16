@@ -8,6 +8,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyTitle>TwitchAutoTitler</AssemblyTitle>
+    <Product>TwitchAutoTitler</Product>
+    <Description>Automates Twitch game category updates from OBS capture evidence.</Description>
+    <Version>0.1.0</Version>
+    <ApplicationManifest Condition="Exists('app.manifest')">app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../TwitchAutoTitler.Core/TwitchAutoTitler.Core.csproj" />
