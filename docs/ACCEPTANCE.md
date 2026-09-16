@@ -137,3 +137,14 @@ This checkpoint remains code-level evidence only. M3 is not accepted: the UI has
 - No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-OAuth fixture based.
 
 This checkpoint remains code-level evidence only. The M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in) remain pending, and the UI has still not been interactively exercised on this host. With the §6 schedule implemented, the remaining plan work is: real process/OBS observation providers (M0 live-gate scope), interactive UI verification, and release packaging.
+
+## Windows process observation provider review — 16 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --configfile NuGet.Config`): succeeded with zero warnings/errors.
+- Core test run: 83 passed, 0 failed, 0 skipped (unchanged; the provider lives in Infrastructure and is exercised by a live probe, not unit fixtures).
+- Added `WindowsProcessObservationProvider` (Infrastructure): implements the PLAN.md §4 Windows provider — samples running processes and the foreground window without administrator privileges, tracks instances by PID plus start time, prefers the canonical full executable path and falls back to the executable file name where path access is denied, and skips access-denied or exited-mid-enumeration processes instead of failing. No process memory, command lines or window content are read. Foreground resolution is injected as a delegate so tests can script it without a desktop session.
+- Live read-only probe on this machine (Windows build 26100, normal user): 166 processes observed, exactly one foreground observation (`msedge.exe`, full canonical path, valid PID and start time), and 105 access-denied start-time reads correctly skipped without breaking enumeration. This is an ordinary-app observation, not the M0 two-game proof.
+- App wiring: `CompositionRoot` now builds the automation runtime with the real process provider; the OBS stub remains in place pending the OBS WebSocket adapter (M0 live-gate scope).
+- No Twitch request, credential, or OBS mutation was involved; the probe only read local process metadata.
+
+This checkpoint remains code-level evidence only. The M0 live gates remain pending: the two-game process proof (requires two actual games running), the OBS WebSocket adapter and live session, and Twitch public-client sign-in. The remaining plan work after those is interactive UI verification and release packaging.
