@@ -6,13 +6,17 @@ namespace TwitchAutoTitler.Core;
 /// (which blocks writes) instead of a hard failure, and so the engine's
 /// staleness gate (MaxProviderAge) governs availability.
 /// </summary>
-public sealed class TwitchObservationAdapter : ITwitchObservationProvider
+public sealed class TwitchObservationAdapter : ITwitchObservationProvider, ITwitchObservationCache
 {
+    private static readonly TimeSpan MinimumPollInterval = TimeSpan.FromSeconds(30);
     private readonly ITwitchApiReader _reader;
     private readonly Func<string> _accessToken;
     private readonly Func<string> _broadcasterId;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly TimeProvider _timeProvider;
     private TwitchObservation? _lastObservation;
+    private string? _lastBroadcasterId;
+    private string? _lastAccessToken;
 
     public TwitchObservationAdapter(
         ITwitchApiReader reader,
@@ -23,7 +27,7 @@ public sealed class TwitchObservationAdapter : ITwitchObservationProvider
         _reader = reader ?? throw new ArgumentNullException(nameof(reader));
         _accessToken = accessToken ?? throw new ArgumentNullException(nameof(accessToken));
         _broadcasterId = broadcasterId ?? throw new ArgumentNullException(nameof(broadcasterId));
-        _ = timeProvider; // Reserved for future staleness-aware caching.
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async ValueTask<TwitchObservation> ObserveAsync(
@@ -32,15 +36,38 @@ public sealed class TwitchObservationAdapter : ITwitchObservationProvider
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            var accessToken = _accessToken();
+            var broadcasterId = _broadcasterId();
+            if (string.IsNullOrWhiteSpace(accessToken) || string.IsNullOrWhiteSpace(broadcasterId))
+            {
+                InvalidateCore();
+                return new TwitchObservation(
+                    observedAtUtc, IsConnected: false, IsAuthorized: false, IsLive: false, null, null);
+            }
+
+            if (!string.Equals(_lastBroadcasterId, broadcasterId, StringComparison.Ordinal) ||
+                !string.Equals(_lastAccessToken, accessToken, StringComparison.Ordinal))
+            {
+                InvalidateCore();
+                _lastBroadcasterId = broadcasterId;
+                _lastAccessToken = accessToken;
+            }
+
+            if (_lastObservation is { } recent &&
+                observedAtUtc - recent.ObservedAtUtc < MinimumPollInterval)
+            {
+                return recent;
+            }
+
             TwitchChannel? channel;
             TwitchLiveStream? live = null;
             var readFailed = false;
             try
             {
-                channel = await _reader.GetChannelAsync(_accessToken(), _broadcasterId(), cancellationToken);
-                live = await _reader.GetLiveStreamAsync(_accessToken(), _broadcasterId(), cancellationToken);
+                channel = await _reader.GetChannelAsync(accessToken, broadcasterId, cancellationToken);
+                live = await _reader.GetLiveStreamAsync(accessToken, broadcasterId, cancellationToken);
             }
-            catch (TwitchHttpException exception) when (exception.IsUnauthorized)
+            catch (TwitchHttpException exception) when (exception.IsUnauthorized || exception.IsForbidden)
             {
                 // An invalid authorization is a distinct, non-stale state: the
                 // engine must show reconnect-required, not a stale snapshot.
@@ -80,5 +107,45 @@ public sealed class TwitchObservationAdapter : ITwitchObservationProvider
         {
             _gate.Release();
         }
+    }
+
+    public void RecordCategory(string categoryId, string? categoryName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(categoryId);
+        _gate.Wait();
+        try
+        {
+            _lastObservation = new TwitchObservation(
+                _timeProvider.GetUtcNow(),
+                IsConnected: true,
+                IsAuthorized: true,
+                IsLive: _lastObservation?.IsLive ?? false,
+                categoryId,
+                categoryName);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public void Invalidate()
+    {
+        _gate.Wait();
+        try
+        {
+            InvalidateCore();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private void InvalidateCore()
+    {
+        _lastObservation = null;
+        _lastBroadcasterId = null;
+        _lastAccessToken = null;
     }
 }

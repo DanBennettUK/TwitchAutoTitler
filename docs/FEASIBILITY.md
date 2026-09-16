@@ -44,7 +44,7 @@ $env:NUGET_PACKAGES = (Join-Path (Get-Location) '.tools\nuget')
 - An approved outside-sandbox run at `2026-09-15T13:59:25Z` resolved the foreground process to `ChatGPT.exe`; executable identity and start time were available. This demonstrates that the same normal-user path works when a desktop foreground window is exposed.
 - The protected-process fixture checked PID 4 and `lsass` when present. The summarized access states were `error,access-denied`; the process sample continued and exited cleanly. Access denial is therefore handled as an observation rather than a fatal scan error.
 
-The probe intentionally emits aggregate counts, requested names, and the foreground executable name only. It omits full process lists, command lines, memory, and window titles. It checks executable and start-time access; production PID-plus-start-time instance tracking remains to implement.
+The probe intentionally emits aggregate counts, requested names, and the foreground executable name only. It omits full process lists, command lines, memory, and window titles. It checks executable and start-time access. The production provider now tracks PID-plus-start-time instances in `WindowsProcessObservationProvider`; the two-game live proof remains pending.
 
 ### M0 boundary
 

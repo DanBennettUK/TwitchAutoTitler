@@ -20,6 +20,10 @@ internal static class TwitchHttp
         {
             throw new TwitchTransportException("The Twitch request could not be sent.", exception);
         }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TwitchTransportException("The Twitch request timed out.", new TimeoutException(exception.Message, exception));
+        }
 
         if (response.IsSuccessStatusCode)
         {
@@ -45,6 +49,11 @@ internal static class TwitchHttp
         {
             await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
             return await JsonDocument.ParseAsync(content, cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TwitchTransportException("The Twitch response timed out while it was being read.",
+                new TimeoutException(exception.Message, exception));
         }
         catch (JsonException exception)
         {
@@ -166,6 +175,11 @@ internal static class TwitchHttp
             await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
             using var document = await JsonDocument.ParseAsync(content, cancellationToken: cancellationToken);
             return OptionalString(document.RootElement, "error") ?? OptionalString(document.RootElement, "message");
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TwitchTransportException("The Twitch error response timed out while it was being read.",
+                new TimeoutException(exception.Message, exception));
         }
         catch (OperationCanceledException)
         {

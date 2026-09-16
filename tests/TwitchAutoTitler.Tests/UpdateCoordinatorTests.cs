@@ -223,6 +223,49 @@ public sealed class UpdateCoordinatorTests
     }
 
     [Fact]
+    public async Task ExternalEditAfterWriteEntersHoldAndDoesNotRetry()
+    {
+        var handler = new FakeHandler((request, self) =>
+        {
+            if (request.Method == HttpMethod.Patch)
+            {
+                return NoContent();
+            }
+
+            // The first read is the preflight baseline; an unrelated value on
+            // readback means the write raced an external editor.
+            return Channel(self.ReadCount == 1 ? "111" : "999");
+        });
+        var (reader, writer) = Clients(handler);
+        var coordinator = new CategoryUpdateCoordinator(reader, writer, RefreshNever);
+
+        var result = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+
+        Assert.Equal(UpdateOutcome.FailedHoldRequired, result.Outcome);
+        Assert.True(result.ManualHoldEntered);
+        Assert.Equal(1, handler.WriteCount);
+        Assert.Equal(2, handler.ReadCount);
+    }
+
+    [Fact]
+    public async Task EligibilityCallbackCanCancelBeforeWrite()
+    {
+        var handler = new FakeHandler((request, _) =>
+            request.Method == HttpMethod.Patch ? NoContent() : Channel("111"));
+        var (reader, writer) = Clients(handler);
+        var coordinator = new CategoryUpdateCoordinator(reader, writer, RefreshNever);
+
+        var result = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules(),
+            verifyEligibility: _ => Task.FromResult(false));
+
+        Assert.Equal(UpdateOutcome.SkippedDecisionChanged, result.Outcome);
+        Assert.Equal(0, handler.WriteCount);
+        Assert.Equal(1, handler.ReadCount);
+    }
+
+    [Fact]
     public async Task ConcurrentApplyIsCoalescedToSingleWriter()
     {
         var firstReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -289,6 +332,7 @@ public sealed class UpdateCoordinatorTests
 
     private static AutomationRules ValidRules() => new()
     {
+        AutomationEnabled = true,
         Mappings = new[] { new GameMapping("game.exe", "Game", "509658", "Category") }
     };
 

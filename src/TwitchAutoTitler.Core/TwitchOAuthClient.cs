@@ -81,13 +81,30 @@ public sealed class TwitchOAuthClient : ITwitchOAuthClient
 
     public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(
         string deviceCode,
+        IReadOnlyCollection<string> scopes,
         CancellationToken cancellationToken = default)
     {
         TwitchHttp.RequireClientId(_options.ClientId);
         var value = TwitchHttp.RequireValue(deviceCode, "device code");
+        if (scopes is null)
+        {
+            throw new TwitchConfigurationException("OAuth scopes are required.");
+        }
+
+        var scopeValues = scopes
+            .Where(scope => !string.IsNullOrWhiteSpace(scope))
+            .Select(scope => scope.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (scopeValues.Length == 0)
+        {
+            throw new TwitchConfigurationException("At least one OAuth scope is required.");
+        }
+
         return RequestTokenAsync(new Dictionary<string, string>
         {
             ["client_id"] = _options.ClientId!,
+            ["scopes"] = string.Join(' ', scopeValues),
             ["device_code"] = value,
             ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code"
         }, cancellationToken);
@@ -121,7 +138,7 @@ public sealed class TwitchOAuthClient : ITwitchOAuthClient
         var clientId = TwitchHttp.RequiredString(root, "client_id");
         if (!string.Equals(clientId, _options.ClientId, StringComparison.Ordinal))
         {
-            throw new TwitchProtocolException("The validated token belongs to a different Twitch client.");
+            throw new TwitchAuthorizationException("The validated token belongs to a different Twitch client.");
         }
 
         var validation = new TwitchTokenValidation(

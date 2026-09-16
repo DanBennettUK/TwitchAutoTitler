@@ -38,6 +38,9 @@
                                            Foreground="{StaticResource MutedBrush}"
                                            Text="Twitch state is unknown until the first tick." />
                                 <StackPanel Margin="0,16,0,0" Orientation="Horizontal">
+                                    <Button x:Name="AutomationToggleButton" Padding="14,7"
+                                            Background="{StaticResource AccentBrush}" Foreground="#111827"
+                                            Click="AutomationToggle_Click" Content="Enable automation" />
                                     <Button Padding="14,7" Background="{StaticResource AccentBrush}" Foreground="#111827"
                                             Click="ResumeHold_Click" Content="Resume after manual hold" />
                                     <Button Margin="12,0,0,0" Padding="14,7" Background="#374151" Foreground="{StaticResource TextBrush}"
@@ -79,6 +82,19 @@
                     <StackPanel>
                         <Border Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
                             <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="Twitch app setup" />
+                                <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
+                                           Text="Create a public Twitch application, then paste its Client ID here. The Client ID is public; no client secret is used by this Windows app." />
+                                <TextBox x:Name="ClientIdTextBox" Margin="0,12,0,0" Padding="8,6"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#4B5563" />
+                                <Button x:Name="SaveClientIdButton" Margin="0,10,0,0" Padding="14,7"
+                                        HorizontalAlignment="Left" Background="{StaticResource AccentBrush}"
+                                        Foreground="#111827" Click="SaveClientId_Click" Content="Save Client ID" />
+                            </StackPanel>
+                        </Border>
+                        <Border Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
                                 <TextBlock FontSize="16" FontWeight="SemiBold" Text="Twitch" />
                                 <TextBlock x:Name="TwitchConnectionText" Margin="0,10,0,0" TextWrapping="Wrap"
                                            Foreground="{StaticResource MutedBrush}"
@@ -96,7 +112,17 @@
                                 <TextBlock FontSize="16" FontWeight="SemiBold" Text="OBS" />
                                 <TextBlock x:Name="ObsConnectionText" Margin="0,10,0,0" TextWrapping="Wrap"
                                            Foreground="{StaticResource MutedBrush}"
-                                           Text="OBS WebSocket observation is active: each automation tick connects to obs-websocket v5 at ws://127.0.0.1:4455, reads streaming state, the program scene, and capture sources, then disconnects. Enable the WebSocket server in OBS (Tools → WebSocket Server Settings) and set a password there; without OBS running, the loop blocks writes until it is available." />
+                                           Text="OBS WebSocket observation connects to obs-websocket v5 at ws://127.0.0.1:4455, reads streaming state, the program scene, and scene items, then disconnects. Enable the WebSocket server in OBS (Tools → WebSocket Server Settings)." />
+                                <TextBlock Margin="0,10,0,0" Foreground="{StaticResource MutedBrush}"
+                                           Text="OBS password (optional when OBS authentication is disabled):" />
+                                <PasswordBox x:Name="ObsPasswordBox" Margin="0,8,0,0" Padding="8,6"
+                                             Background="#111827" Foreground="{StaticResource TextBrush}"
+                                             BorderBrush="#4B5563" />
+                                <Button Margin="0,10,0,0" Padding="14,7" HorizontalAlignment="Left"
+                                        Background="#374151" Foreground="{StaticResource TextBrush}"
+                                        Click="SaveObsPassword_Click" Content="Save OBS password" />
+                                <TextBlock x:Name="ObsPasswordStatusText" Margin="0,8,0,0"
+                                           Foreground="{StaticResource MutedBrush}" Text="No OBS password is stored." />
                             </StackPanel>
                         </Border>
                         <Border Margin="0,16,0,0" Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">

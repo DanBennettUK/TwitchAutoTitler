@@ -86,6 +86,11 @@ public sealed record AutomationRules
     public const int CurrentSchemaVersion = 1;
 
     public int SchemaVersion { get; init; } = CurrentSchemaVersion;
+    /// <summary>
+    /// Explicit write enable. New and migrated configurations stay in preview
+    /// mode until the user deliberately enables automation.
+    /// </summary>
+    public bool AutomationEnabled { get; init; }
     public bool Paused { get; init; }
     public TimeSpan StabilityDelay { get; init; } = TimeSpan.FromSeconds(15);
     public TimeSpan Cooldown { get; init; } = TimeSpan.FromSeconds(60);
@@ -110,7 +115,8 @@ public sealed record DecisionState(
     DateTimeOffset? LastAutomaticChangeAtUtc = null,
     PendingCandidate? Pending = null,
     bool ManualHold = false,
-    bool OwnWriteInFlight = false)
+    bool OwnWriteInFlight = false,
+    IReadOnlySet<string>? InvalidCategoryIds = null)
 {
     public static DecisionState Empty { get; } = new();
 }
@@ -126,6 +132,7 @@ public enum DecisionKind
 public enum DecisionReason
 {
     None,
+    AutomationDisabled,
     Paused,
     ObservationInFuture,
     ObservationStale,

@@ -8,6 +8,31 @@ public sealed class DecisionEngineTests
     private static readonly DateTimeOffset Start = new(2026, 9, 15, 14, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public void NewRulesArePreviewOnlyUntilExplicitlyEnabled()
+    {
+        var rules = Rules(Mapping("game-a", "A", "1")) with { AutomationEnabled = false };
+        var result = Evaluate(rules, DecisionState.Empty, Start, Process("game-a", 10, Start, true));
+
+        Assert.Equal(DecisionKind.Blocked, result.Decision.Kind);
+        Assert.Equal(DecisionReason.AutomationDisabled, result.Decision.Reason);
+    }
+
+    [Fact]
+    public void RejectedCategoryIsHeldOutUntilRulesAreReloaded()
+    {
+        var rules = Rules(Mapping("game-a", "A", "1"));
+        var state = DecisionState.Empty with
+        {
+            InvalidCategoryIds = new HashSet<string>(StringComparer.Ordinal) { "1" }
+        };
+
+        var result = Evaluate(rules, state, Start, Process("game-a", 10, Start, true));
+
+        Assert.Equal(DecisionKind.Blocked, result.Decision.Kind);
+        Assert.Equal(DecisionReason.UnknownCategory, result.Decision.Reason);
+    }
+
+    [Fact]
     public void CandidateTimerPersistsAcrossFreshProviderSamples()
     {
         var rules = Rules(Mapping("game-a", "A", "1"));
@@ -295,8 +320,20 @@ public sealed class DecisionEngineTests
         }
     }
 
+    [Fact]
+    public void RuleValidationRejectsUnknownSceneAction()
+    {
+        var errors = RuleValidation.Validate(new AutomationRules
+        {
+            SceneRules = new[] { new SceneRule("Program", (SceneRuleAction)999) }
+        });
+
+        Assert.Contains(errors, error => error.Contains("unknown action", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static AutomationRules Rules(params GameMapping[] mappings) => new()
     {
+        AutomationEnabled = true,
         StabilityDelay = TimeSpan.FromSeconds(15),
         Cooldown = TimeSpan.FromSeconds(60),
         MaxProcessAge = TimeSpan.FromSeconds(5),

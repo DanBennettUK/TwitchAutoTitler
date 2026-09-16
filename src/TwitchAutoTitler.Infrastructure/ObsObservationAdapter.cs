@@ -31,8 +31,9 @@ public sealed class ObsObservationAdapter : IObsObservationProvider
             return await client.ObserveAsync(observedAtUtc, cancellationToken);
         }
         catch (Exception exception) when (
-            exception is ObsWebSocketException or WebSocketException or IOException or
-                OperationCanceledException or ObjectDisposedException)
+            exception is ObsWebSocketException or WebSocketException or IOException or System.Text.Json.JsonException or
+                ObjectDisposedException ||
+                exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
             // Unavailable OBS blocks writes through the engine's availability gate.
             return new ObsObservation(

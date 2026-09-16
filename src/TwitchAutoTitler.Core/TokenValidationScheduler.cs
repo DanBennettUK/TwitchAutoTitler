@@ -61,7 +61,9 @@ public sealed class TokenValidationScheduler
         var now = _timeProvider.GetUtcNow();
         if (_lastValidatedAtUtc is { } last && now - last < _interval)
         {
-            return TokenValidationOutcome.Connected; // Not due; treat as healthy.
+            return _session.IsConnected
+                ? TokenValidationOutcome.Connected
+                : TokenValidationOutcome.NotConnected;
         }
 
         try

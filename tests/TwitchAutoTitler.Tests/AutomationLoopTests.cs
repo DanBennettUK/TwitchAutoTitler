@@ -10,7 +10,7 @@ public sealed class AutomationLoopTests
     [Fact]
     public async Task TickWithoutRulesDoesNothing()
     {
-        var (loop, writer, _) = CreateLoop(withRules: false);
+        var (loop, writer, _) = await CreateLoop(withRules: false);
 
         await loop.TickOnceAsync();
 
@@ -20,7 +20,7 @@ public sealed class AutomationLoopTests
     [Fact]
     public async Task TickWithoutSessionDoesNothing()
     {
-        var (loop, writer, _) = CreateLoop(withRules: true, connectedSession: false);
+        var (loop, writer, _) = await CreateLoop(withRules: true, connectedSession: false);
 
         await loop.TickOnceAsync();
 
@@ -28,9 +28,41 @@ public sealed class AutomationLoopTests
     }
 
     [Fact]
+    public async Task SignOutThroughLoopClearsSessionBeforeNextTick()
+    {
+        var (loop, session) = await CreateSignOutLoop();
+
+        await loop.SignOutAsync();
+
+        Assert.False(session.IsConnected);
+    }
+
+    [Fact]
+    public async Task SafetyToggleDoesNotRetryRejectedCategory()
+    {
+        var (loop, writer, _) = await CreateLoop(withRules: true, connectedSession: true);
+        writer.ThrowInvalidMapping = true;
+        var ticks = new List<RuntimeTickResult>();
+        loop.TickCompleted += (result, _) => ticks.Add(result);
+
+        await loop.TickOnceAsync();
+        ((SettableTime)loopTime!).SetUtcNow(Start.AddSeconds(15));
+        await loop.TickOnceAsync();
+
+        Assert.Equal(UpdateOutcome.FailedInvalidMapping, ticks[1].Update?.Outcome);
+
+        await loop.SetPausedAsync(true);
+        await loop.SetPausedAsync(false);
+        await loop.TickOnceAsync();
+
+        Assert.Equal(DecisionReason.UnknownCategory, ticks[2].Evaluation.Decision.Reason);
+        Assert.Equal(1, writer.WriteCount);
+    }
+
+    [Fact]
     public async Task TickWithRulesAndSessionRunsAndAdvancesState()
     {
-        var (loop, writer, twitch) = CreateLoop(withRules: true, connectedSession: true);
+        var (loop, writer, twitch) = await CreateLoop(withRules: true, connectedSession: true);
         var ticks = new List<RuntimeTickResult>();
         loop.TickCompleted += (result, _) => ticks.Add(result);
 
@@ -51,7 +83,7 @@ public sealed class AutomationLoopTests
         {
             var rulesPath = Path.Combine(directory, "rules.json");
             await File.WriteAllTextAsync(rulesPath, "{ not valid json");
-            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var (loop, _, _) = await CreateLoop(withRules: false, rulesPathOverride: rulesPath);
             var errors = new List<string>();
             loop.RulesError += errors.Add;
 
@@ -77,6 +109,7 @@ public sealed class AutomationLoopTests
             var backupPath = $"{rulesPath}.bak";
             var rules = new AutomationRules
             {
+                AutomationEnabled = true,
                 Mappings = new[] { new GameMapping("game-a.exe", "Game A", "1", "Category 1") }
             };
             // Produce a valid primary + backup pair (the first save has no prior
@@ -87,7 +120,7 @@ public sealed class AutomationLoopTests
             Assert.True(File.Exists(backupPath));
             await File.WriteAllTextAsync(rulesPath, "{ corrupted");
 
-            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var (loop, _, _) = await CreateLoop(withRules: false, rulesPathOverride: rulesPath);
             var errors = new List<string>();
             var recoveries = new List<string>();
             loop.RulesError += errors.Add;
@@ -114,7 +147,7 @@ public sealed class AutomationLoopTests
         {
             var rulesPath = Path.Combine(directory, "rules.json");
             await File.WriteAllTextAsync(rulesPath, "{ corrupted");
-            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var (loop, _, _) = await CreateLoop(withRules: false, rulesPathOverride: rulesPath);
             var recoveries = new List<string>();
             loop.RulesRecovered += recoveries.Add;
 
@@ -138,7 +171,7 @@ public sealed class AutomationLoopTests
             var rulesPath = Path.Combine(directory, "rules.json");
             await File.WriteAllTextAsync(rulesPath, "{ corrupted");
             await File.WriteAllTextAsync($"{rulesPath}.bak", "{ also corrupted");
-            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var (loop, _, _) = await CreateLoop(withRules: false, rulesPathOverride: rulesPath);
             var errors = new List<string>();
             var recoveries = new List<string>();
             loop.RulesError += errors.Add;
@@ -159,7 +192,7 @@ public sealed class AutomationLoopTests
     [Fact]
     public async Task LoopSurvivesUnexpectedTickFailure()
     {
-        var (loop, writer, _) = CreateLoop(withRules: true, connectedSession: true, throwOnTick: true);
+        var (loop, writer, _) = await CreateLoop(withRules: true, connectedSession: true, throwOnTick: true);
         var ticks = new List<RuntimeTickResult>();
         loop.TickCompleted += (result, _) => ticks.Add(result);
 
@@ -179,7 +212,7 @@ public sealed class AutomationLoopTests
         Assert.Equal(1, writer.WriteCount);
     }
 
-    private static (AutomationLoop Loop, FakeWriter Writer, FakeTwitchSource Twitch) CreateLoop(
+    private static async Task<(AutomationLoop Loop, FakeWriter Writer, FakeTwitchSource Twitch)> CreateLoop(
         bool withRules,
         bool connectedSession = false,
         bool throwOnTick = false,
@@ -192,9 +225,10 @@ public sealed class AutomationLoopTests
         {
             var rules = new AutomationRules
             {
+                AutomationEnabled = true,
                 Mappings = new[] { new GameMapping("game-a.exe", "Game A", "1", "Category 1") }
             };
-            new RuleConfigurationStore().SaveAsync(rulesPath, rules).GetAwaiter().GetResult();
+            await new RuleConfigurationStore().SaveAsync(rulesPath, rules);
         }
 
         var twitch = new FakeTwitchSource();
@@ -210,6 +244,26 @@ public sealed class AutomationLoopTests
         var loop = new AutomationLoop(
             runtime, session, new RuleConfigurationStore(), rulesPath, TimeSpan.FromSeconds(2), loopTime);
         return (loop, writer, twitch);
+    }
+
+    private static async Task<(AutomationLoop Loop, FakeSession Session)> CreateSignOutLoop()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-signout-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var rulesPath = Path.Combine(directory, "rules.json");
+        await new RuleConfigurationStore().SaveAsync(rulesPath, new AutomationRules
+        {
+            AutomationEnabled = false
+        });
+
+        var session = new FakeSession(connected: true);
+        var twitch = new FakeTwitchSource();
+        var runtime = new AutomationRuntime(
+            new FakeProcessSource(),
+            new FakeObsSource(),
+            twitch,
+            new CategoryUpdateCoordinator(twitch, new FakeWriter(), RefreshNever));
+        return (new AutomationLoop(runtime, session, new RuleConfigurationStore(), rulesPath), session);
     }
 
     private static Task<string?> RefreshNever(string _, CancellationToken __) =>
@@ -251,7 +305,7 @@ public sealed class AutomationLoopTests
             IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, CancellationToken cancellationToken = default) =>
+        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task<TwitchTokenSet> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default) =>
@@ -319,6 +373,8 @@ public sealed class AutomationLoopTests
 
         public bool ThrowOnWrite { get; init; }
 
+        public bool ThrowInvalidMapping { get; set; }
+
         public Task UpdateCategoryAsync(
             string accessToken, string broadcasterId, string categoryId,
             CancellationToken cancellationToken = default)
@@ -327,6 +383,11 @@ public sealed class AutomationLoopTests
             if (ThrowOnWrite)
             {
                 throw new InvalidOperationException("simulated coordinator failure");
+            }
+
+            if (ThrowInvalidMapping)
+            {
+                throw new TwitchHttpException(400, "invalid category", null);
             }
 
             return Task.CompletedTask;

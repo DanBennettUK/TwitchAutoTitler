@@ -189,3 +189,68 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
 - Verified the publish command end-to-end on this machine: `dotnet publish -c Release -r win-x64 --self-contained true` produced `publish/win-x64/` with `TwitchAutoTitler.App.exe` (0.16 MB) plus the bundled .NET 10 runtime — 271 files, ~197 MB total, no installed runtime required on the target machine. The package is unsigned; signing/distribution remains a distinct M4 release gate per PLAN.md.
 - Added assembly metadata (title, product, description, version 0.1.0) to the App project and gitignored the `publish/` output directory.
 - The package was not launched interactively; UI exercise remains part of the M3 manual gate on a machine with a live OBS session and Twitch credentials.
+
+## Independent Astra review and remediation — 16 September 2026
+
+- The full review was performed with Astra at medium reasoning over the repository,
+  `CURRENTSTATUS.md`, `PLAN.md`, `ACCEPTANCE.md`, the app wiring and the fixture
+  tests. The changes below are implementation work on the current branch, not a
+  live-gate acceptance.
+- Corrected the OBS protocol assumptions: obs-websocket v5 sends Hello as op 0,
+  negotiates RPC version 1, and scene sources are read through
+  `GetSceneItemList`/`GetGroupSceneItemList`. The client now bounds message size
+  and operation time, checks the `GetVersion` capability list, cleans up sockets,
+  traverses nested scenes with cycle and item limits, and treats source names as
+  untrusted. See the
+  [OBS protocol reference](https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md).
+- Added first-run Twitch Client ID setup, DPAPI-protected OBS password storage,
+  explicit preview-only-by-default automation enablement, immediate tray
+  pause/resume, captured-dispatcher UI updates and per-user single-instance
+  enforcement.
+- Fixed device-code sign-in so the WPF dialog stays responsive while the session
+  polls `authorization_pending`/`slow_down`; serialized sign-in, refresh,
+  validation and sign-out; added permanent-auth disconnect behavior; and retained
+  Twitch's required scope in the public-client flow. See the
+  [Twitch device-code flow](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow).
+- Hardened the write path with preflight reads, eligibility revalidation before
+  each write, bounded readback, retry-after/429/5xx handling, invalid-mapping and
+  authorization outcomes, external-edit/uncertain-write manual holds, fresh
+  cooldown timestamps, invalid-category holds, authorization-cache invalidation
+  and rule recovery that disarms automation.
+- Added regression coverage for these paths. Current verification: full solution
+  build succeeded with 0 warnings and 0 errors; the expanded test suite passed
+  **138/138**. DPAPI tests run against the current Windows user profile.
+- Routed Connections-tab sign-out through the automation loop serialization gate
+  and added a regression test so disconnect cannot race a tick's final write
+  eligibility check.
+- Added transient saved-token restore handling so a temporary Twitch 429/5xx
+  leaves the app disconnected and retryable instead of aborting runtime startup.
+- Preserved permanent invalid-category holds across Pause/automation-toggle
+  changes, requiring a rules reload or mapping repair before that category is
+  considered again.
+- No live Twitch request, credential, category mutation or OBS connection was
+  performed during this review. M0 live proof, M3 interactive UI exercise and
+  M4 release acceptance remain open.
+
+### Read-only runtime and packaging checks
+
+- `M0Probe obs --attempts 2` made only bounded loopback attempts; with OBS not
+  running it returned `unavailable` twice and exited with the expected non-zero
+  probe status. It did not hang or mutate OBS.
+- `M0Probe processes --process obs64 --process TwitchAutoTitler` completed with
+  process enumeration working (296 processes), a readable foreground Edge
+  process, no matching OBS/TwitchAutoTitler process, and protected-process
+  results reported as `error,access-denied` without aborting.
+- The self-contained `win-x64` publish completed after a runtime-specific
+  restore into a fresh output: 479 files, 206,674,937 bytes, app file version
+  0.1.0.0.
+- Launching the published executable succeeded. A second simultaneous launch
+  exited immediately because of the single-instance mutex; the first test
+  process was then stopped by PID after verifying its exact executable path.
+- No local Client ID, token or OBS password existed before this check, and the
+  app created no credential files. No live account or OBS session was used.
+- The packaged first-run UI was also inspected without credentials or saved
+  changes: Status, Games & rules, and Connections rendered with the expected
+  setup guidance, explicit automation gate, Client ID control, DPAPI-backed OBS
+  password control, and process-provider status. Full live M3 interaction and
+  the 60-minute resource run remain pending.

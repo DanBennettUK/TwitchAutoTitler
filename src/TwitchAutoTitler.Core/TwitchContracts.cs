@@ -8,7 +8,7 @@ public sealed class TwitchConfigurationException : Exception
     }
 }
 
-public sealed class TwitchProtocolException : Exception
+public class TwitchProtocolException : Exception
 {
     public TwitchProtocolException(string message)
         : base(message)
@@ -17,6 +17,14 @@ public sealed class TwitchProtocolException : Exception
 
     public TwitchProtocolException(string message, Exception innerException)
         : base(message, innerException)
+    {
+    }
+}
+
+public sealed class TwitchAuthorizationException : TwitchProtocolException
+{
+    public TwitchAuthorizationException(string message)
+        : base(message)
     {
     }
 }
@@ -123,7 +131,7 @@ public sealed record TwitchTokenValidation(
             .ToArray();
         if (missing.Length > 0)
         {
-            throw new TwitchProtocolException("The validated Twitch token lacks a required scope.");
+            throw new TwitchAuthorizationException("The validated Twitch token lacks a required scope.");
         }
     }
 }
@@ -154,10 +162,14 @@ public sealed record TwitchLiveStream(
 
 public interface ITwitchOAuthClient
 {
-    /// <summary>Requests a public-client device code. The caller owns interval-aware polling via ExchangeDeviceCodeAsync.</summary>
+    /// <summary>Requests a public-client device code.</summary>
     Task<TwitchDeviceCode> RequestDeviceCodeAsync(IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default);
 
-    Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, CancellationToken cancellationToken = default);
+    /// <summary>Attempts one device-code exchange; authorization_pending is returned as a typed HTTP error.</summary>
+    Task<TwitchTokenSet> ExchangeDeviceCodeAsync(
+        string deviceCode,
+        IReadOnlyCollection<string> scopes,
+        CancellationToken cancellationToken = default);
 
     Task<TwitchTokenSet> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default);
 

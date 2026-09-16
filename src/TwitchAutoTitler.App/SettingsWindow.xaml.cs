@@ -14,15 +14,32 @@ namespace TwitchAutoTitler.App;
 public partial class SettingsWindow : System.Windows.Window
 {
     private readonly CompositionRoot _composition;
-    private readonly AppRuntime? _runtime;
+    private readonly Action<AppRuntime>? _runtimeChanged;
+    private AppRuntime? _runtime;
     private readonly Queue<string> _activity = new();
 
-    public SettingsWindow(CompositionRoot composition, AppRuntime? runtime)
+    public SettingsWindow(
+        CompositionRoot composition,
+        AppRuntime? runtime,
+        Action<AppRuntime>? runtimeChanged = null)
     {
         _composition = composition ?? throw new ArgumentNullException(nameof(composition));
         _runtime = runtime;
+        _runtimeChanged = runtimeChanged;
         InitializeComponent();
         RulesPathText.Text = _composition.RulesPath;
+        ClientIdTextBox.Text = _composition.LoadClientId() ?? string.Empty;
+        SetRuntimeControls(runtime);
+        UpdateObsPasswordStatus();
+    }
+
+    /// <summary>Adopts the runtime created after first-run Client ID setup.</summary>
+    public void SetRuntime(AppRuntime runtime)
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        _runtime = runtime;
+        SetRuntimeControls(runtime);
+        ReportStatus("Client ID saved; the runtime is ready. Sign in with Twitch to connect.", warn: false);
     }
 
     /// <summary>Called by the tray host when the session or a tick changes state.</summary>
@@ -38,9 +55,27 @@ public partial class SettingsWindow : System.Windows.Window
         });
     }
 
+    /// <summary>Updates the visible decision and provider state after each tick.</summary>
+    public void ReportTick(RuntimeTickResult tick, AutomationRules? rules)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            DecisionText.Text = $"{tick.Evaluation.Decision.Kind} / {tick.Evaluation.Decision.Reason}: {tick.Evaluation.Decision.Explanation}";
+            TwitchStateText.Text = tick.Evaluation.Decision.Kind == DecisionKind.Blocked
+                ? "Provider gates are closed until the blocking condition clears."
+                : "Provider gates are currently open for evaluation.";
+            if (rules is not null)
+            {
+                AutomationToggleButton.Content = rules.AutomationEnabled
+                    ? "Disable automation"
+                    : "Enable automation";
+            }
+        });
+    }
+
     private void Tab_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (e.OriginalSource is not System.Windows.Controls.TabControl tabControl || _runtime is null)
+        if (e.OriginalSource is not System.Windows.Controls.TabControl tabControl)
         {
             return;
         }
@@ -62,7 +97,8 @@ public partial class SettingsWindow : System.Windows.Window
             RulesSummaryText.Text =
                 $"Mappings: {mappings}. Scene rules: {scenes}. Blacklisted: {blacklist}. " +
                 $"Stability delay: {rules.StabilityDelay.TotalSeconds:0}s. Cooldown: {rules.Cooldown.TotalSeconds:0}s. " +
-                $"Paused: {(rules.Paused ? "yes" : "no")}.";
+                $"Paused: {(rules.Paused ? "yes" : "no")}. " +
+                $"Automation writes: {(rules.AutomationEnabled ? "enabled" : "disabled (preview mode)")}.";
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException)
         {
@@ -70,14 +106,14 @@ public partial class SettingsWindow : System.Windows.Window
         }
     }
 
-    private void OpenRulesFile_Click(object sender, RoutedEventArgs e)
+    private async void OpenRulesFile_Click(object sender, RoutedEventArgs e)
     {
         try
         {
             if (!File.Exists(_composition.RulesPath))
             {
-                new RuleConfigurationStore().SaveAsync(
-                    _composition.RulesPath, new AutomationRules()).GetAwaiter().GetResult();
+                await new RuleConfigurationStore().SaveAsync(
+                    _composition.RulesPath, new AutomationRules());
             }
 
             System.Diagnostics.Process.Start(
@@ -92,6 +128,86 @@ public partial class SettingsWindow : System.Windows.Window
         }
     }
 
+    private void SaveClientId_Click(object sender, RoutedEventArgs e)
+    {
+        var clientId = ClientIdTextBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(clientId))
+        {
+            PushActivity("A Twitch Client ID is required before sign-in.");
+            return;
+        }
+
+        try
+        {
+            _composition.SaveClientId(clientId);
+            var runtime = _composition.Build();
+            if (runtime is null)
+            {
+                throw new InvalidOperationException("The runtime could not be built after saving the Client ID.");
+            }
+
+            SetRuntime(runtime);
+            _runtimeChanged?.Invoke(runtime);
+            PushActivity("Twitch Client ID saved.");
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Saving the Twitch Client ID failed: {exception.Message}");
+        }
+    }
+
+    private void SaveObsPassword_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            _composition.SaveObsPassword(ObsPasswordBox.Password);
+            ObsPasswordBox.Clear();
+            UpdateObsPasswordStatus();
+            PushActivity(string.IsNullOrWhiteSpace(_composition.LoadObsPassword())
+                ? "OBS password removed."
+                : "OBS password saved using Windows current-user protection.");
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Saving the OBS password failed: {exception.Message}");
+        }
+    }
+
+    private async void AutomationToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runtime is null)
+        {
+            PushActivity("Save a Twitch Client ID before enabling automation.");
+            return;
+        }
+
+        try
+        {
+            var loop = _runtime.GetOrCreateLoop();
+            if (loop.CurrentRules is null)
+            {
+                await loop.ReloadRulesAsync();
+            }
+
+            var enabled = !(loop.CurrentRules?.AutomationEnabled ?? false);
+            var rules = await loop.SetAutomationEnabledAsync(enabled);
+            SetRuntimeControls(_runtime);
+            PushActivity(enabled
+                ? "Automation enabled; writes remain subject to every safety gate."
+                : "Automation disabled; the app is in preview mode.");
+            ReportStatus(enabled
+                ? "Automation enabled; writes remain subject to every safety gate."
+                : "Automation disabled; the app is in preview mode.", warn: !enabled);
+            AutomationToggleButton.Content = rules.AutomationEnabled
+                ? "Disable automation"
+                : "Enable automation";
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Changing automation state failed: {exception.Message}");
+        }
+    }
+
     private async void SignIn_Click(object sender, RoutedEventArgs e)
     {
         if (_runtime is null)
@@ -101,11 +217,18 @@ public partial class SettingsWindow : System.Windows.Window
             return;
         }
 
+        using var cancellation = new CancellationTokenSource();
         var dialog = new SignInDialog { Owner = this };
+        EventHandler closed = (_, _) => cancellation.Cancel();
+        dialog.Closed += closed;
         try
         {
-            var connected = await _runtime.Session.SignInAsync(dialog.ShowUserCodeAsync);
+            var connected = await _runtime.Session.SignInAsync(dialog.ShowUserCodeAsync, cancellation.Token);
             PushActivity(connected ? "Twitch sign-in completed." : "Twitch sign-in did not complete.");
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            PushActivity("Twitch sign-in was cancelled.");
         }
         catch (Exception exception)
         {
@@ -115,7 +238,11 @@ public partial class SettingsWindow : System.Windows.Window
         }
         finally
         {
-            dialog.Close();
+            dialog.Closed -= closed;
+            if (dialog.IsVisible)
+            {
+                dialog.Close();
+            }
         }
     }
 
@@ -128,7 +255,7 @@ public partial class SettingsWindow : System.Windows.Window
 
         try
         {
-            await _runtime.Session.SignOutAsync();
+            await _runtime.SignOutAsync();
             PushActivity("Signed out of Twitch.");
         }
         catch (Exception exception)
@@ -177,5 +304,33 @@ public partial class SettingsWindow : System.Windows.Window
         ActivityList.ItemsSource = null;
         ActivityList.ItemsSource = _activity.Reverse().ToArray();
         ActivityList.ScrollIntoView(ActivityList.Items[^1]);
+    }
+
+    private void SetRuntimeControls(AppRuntime? runtime)
+    {
+        var hasRuntime = runtime is not null;
+        ClientIdTextBox.IsEnabled = !hasRuntime;
+        SaveClientIdButton.IsEnabled = !hasRuntime;
+        AutomationToggleButton.IsEnabled = hasRuntime;
+        if (hasRuntime)
+        {
+            var rules = runtime!.GetOrCreateLoop().CurrentRules;
+            AutomationToggleButton.Content = rules?.AutomationEnabled == true
+                ? "Disable automation"
+                : "Enable automation";
+        }
+
+        TwitchConnectionText.Text = hasRuntime
+            ? runtime!.Session.IsConnected
+                ? $"Connected as {runtime.Session.BroadcasterLogin ?? runtime.Session.BroadcasterId}."
+                : "Not connected. Use Sign in with Twitch to authorize this app."
+            : "Save a Twitch Client ID before signing in.";
+    }
+
+    private void UpdateObsPasswordStatus()
+    {
+        ObsPasswordStatusText.Text = string.IsNullOrWhiteSpace(_composition.LoadObsPassword())
+            ? "No OBS password is stored."
+            : "An OBS password is stored using Windows current-user protection; it is not displayed here.";
     }
 }

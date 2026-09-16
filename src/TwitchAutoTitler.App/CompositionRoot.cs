@@ -30,6 +30,8 @@ public sealed class CompositionRoot
 
     public string ClientIdPath => Path.Combine(_dataDirectory, "client-id.txt");
 
+    public string ObsPasswordPath => Path.Combine(_dataDirectory, "obs-password.bin");
+
     /// <summary>Reads the public client ID from local settings, or null when unset.</summary>
     public string? LoadClientId()
     {
@@ -51,8 +53,26 @@ public sealed class CompositionRoot
     public void SaveClientId(string clientId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
-        File.WriteAllText(ClientIdPath, clientId.Trim());
+        var temporaryPath = $"{ClientIdPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporaryPath, clientId.Trim());
+            File.Move(temporaryPath, ClientIdPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
+        }
     }
+
+    public string? LoadObsPassword() =>
+        new DpapiSecretStore(ObsPasswordPath, "TwitchAutoTitler/v1/obs-password").Load();
+
+    public void SaveObsPassword(string? password) =>
+        new DpapiSecretStore(ObsPasswordPath, "TwitchAutoTitler/v1/obs-password").Save(password);
 
     /// <summary>
     /// Builds the runtime graph. Returns null when no client ID is configured —
@@ -78,9 +98,15 @@ public sealed class CompositionRoot
         var coordinator = new CategoryUpdateCoordinator(
             apiClient,
             apiClient,
-            (_, _) => refreshCoordinator.RefreshStoredAsync().ContinueWith(
-                task => task.Result?.AccessToken, CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default),
+            async (_, cancellationToken) =>
+            {
+                if (!await session.TryRefreshAsync(cancellationToken))
+                {
+                    return null;
+                }
+
+                return session.AccessToken;
+            },
             TimeProvider.System);
 
         var twitchAdapter = new TwitchObservationAdapter(
@@ -88,7 +114,7 @@ public sealed class CompositionRoot
             () => session.AccessToken ?? string.Empty,
             () => session.BroadcasterId ?? string.Empty);
 
-        return new AppRuntime(session, twitchAdapter, coordinator, apiClient, RulesPath);
+        return new AppRuntime(session, twitchAdapter, coordinator, apiClient, RulesPath, LoadObsPassword);
     }
 
     private static HttpMessageHandler oAuthHandler() => new SocketsHttpHandler
@@ -108,7 +134,8 @@ public sealed record AppRuntime(
     TwitchObservationAdapter TwitchAdapter,
     CategoryUpdateCoordinator Coordinator,
     ITwitchApiReader ApiReader,
-    string RulesPath)
+    string RulesPath,
+    Func<string?> ObsPasswordProvider)
 {
     private AutomationLoop? _loop;
     private TokenValidationScheduler? _validationScheduler;
@@ -127,7 +154,7 @@ public sealed record AppRuntime(
         _loop = new AutomationLoop(
             new AutomationRuntime(
                 new WindowsProcessObservationProvider(),
-                new ObsObservationAdapter(),
+                new ObsObservationAdapter(() => new ObsWebSocketClient(password: ObsPasswordProvider())),
                 TwitchAdapter,
                 Coordinator),
             Session,
@@ -153,6 +180,8 @@ public sealed record AppRuntime(
     }
 
     public Task ClearManualHoldAsync() => GetOrCreateLoop().ClearManualHoldAsync();
+
+    public Task SignOutAsync() => GetOrCreateLoop().SignOutAsync();
 
     public Task ReloadRulesAsync() => GetOrCreateLoop().ReloadRulesAsync();
 }

@@ -38,35 +38,57 @@ public static class DecisionEngine
             LastObservedCategoryId = snapshot.Twitch.CurrentCategoryId
         };
 
+        // A fresh Twitch category change is meaningful even while another
+        // availability gate is closed. Preserve the hold so that an edit made
+        // while OBS is stopped or automation is paused cannot become the new
+        // baseline silently.
+        var externalChangeObserved = !state.OwnWriteInFlight &&
+            snapshot.Twitch.IsConnected &&
+            snapshot.Twitch.IsAuthorized &&
+            Age(snapshot.Twitch.ObservedAtUtc, nowUtc) <= rules.MaxProviderAge &&
+            state.LastObservedCategoryId is not null &&
+            snapshot.Twitch.CurrentCategoryId is not null &&
+            !string.Equals(state.LastObservedCategoryId, snapshot.Twitch.CurrentCategoryId,
+                StringComparison.Ordinal);
+        var gatedState = externalChangeObserved
+            ? nextState with { ManualHold = true, Pending = null }
+            : nextState;
+
         if (rules.Paused)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.Paused, "Automation is paused.");
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.Paused, "Automation is paused.");
+        }
+
+        if (!rules.AutomationEnabled)
+        {
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.AutomationDisabled,
+                "Automation is in preview mode; enable writes from the tray or settings.");
         }
 
         if (!snapshot.Obs.IsConnected)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.ObsUnavailable, "OBS is not connected.");
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.ObsUnavailable, "OBS is not connected.");
         }
 
         if (!snapshot.Obs.IsStreaming)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.ObsNotStreaming, "OBS is not streaming.");
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.ObsNotStreaming, "OBS is not streaming.");
         }
 
         if (!snapshot.Twitch.IsConnected)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.TwitchUnavailable, "Twitch is not connected.");
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.TwitchUnavailable, "Twitch is not connected.");
         }
 
         if (!snapshot.Twitch.IsAuthorized)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.TwitchAuthorizationInvalid,
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.TwitchAuthorizationInvalid,
                 "Twitch authorization is unavailable or invalid.");
         }
 
         if (!snapshot.Twitch.IsLive)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.TwitchChannelOffline,
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.TwitchChannelOffline,
                 "The linked Twitch channel is offline.");
         }
 
@@ -74,24 +96,20 @@ public static class DecisionEngine
             Age(snapshot.Obs.ObservedAtUtc, nowUtc) > rules.MaxProviderAge ||
             Age(snapshot.Twitch.ObservedAtUtc, nowUtc) > rules.MaxProviderAge)
         {
-            return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.ObservationStale,
+            return Blocked(gatedState with { Pending = null }, nowUtc, DecisionReason.ObservationStale,
                 "OBS or Twitch state is stale.");
-        }
-
-        if (!state.OwnWriteInFlight &&
-            state.LastObservedCategoryId is not null &&
-            snapshot.Twitch.CurrentCategoryId is not null &&
-            !string.Equals(state.LastObservedCategoryId, snapshot.Twitch.CurrentCategoryId,
-                StringComparison.Ordinal))
-        {
-            return Blocked(nextState with { Pending = null, ManualHold = true }, nowUtc, DecisionReason.ManualHold,
-                "The Twitch category changed outside this app; resume is required.");
         }
 
         if (state.ManualHold)
         {
-            return Blocked(nextState with { Pending = null, ManualHold = true }, nowUtc, DecisionReason.ManualHold,
+            return Blocked(gatedState with { Pending = null, ManualHold = true }, nowUtc, DecisionReason.ManualHold,
                 "Automation is held after an external Twitch category change.");
+        }
+
+        if (externalChangeObserved)
+        {
+            return Blocked(gatedState with { Pending = null, ManualHold = true }, nowUtc, DecisionReason.ManualHold,
+                "The Twitch category changed outside this app; resume is required.");
         }
 
         var programScene = FindProgramScene(snapshot.Obs);
@@ -108,6 +126,12 @@ public static class DecisionEngine
 
         if (rules.Pin is not null)
         {
+            if (IsInvalidCategory(state, rules.Pin.CategoryId))
+            {
+                return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.UnknownCategory,
+                    "The pinned Twitch category was rejected and needs to be repaired before it can be used again.");
+            }
+
             return ApplyImmediateSelection(rules, nextState, snapshot, nowUtc,
                 rules.Pin.CategoryId, rules.Pin.CategoryName, DecisionReason.Pinned, null, skipStability: true);
         }
@@ -118,6 +142,12 @@ public static class DecisionEngine
             {
                 return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.UnknownCategory,
                     "The current scene rule has no Twitch category ID.");
+            }
+
+            if (IsInvalidCategory(state, sceneRule.CategoryId))
+            {
+                return Blocked(nextState with { Pending = null }, nowUtc, DecisionReason.UnknownCategory,
+                    "The scene rule's Twitch category was rejected and needs to be repaired before it can be used again.");
             }
 
             return ApplyImmediateSelection(rules, nextState, snapshot, nowUtc,
@@ -325,10 +355,15 @@ public static class DecisionEngine
 
             if (!mappings.TryGetValue(process.Instance.ExecutableIdentity, out var mapping))
             {
-                continue;
+                mapping = mappings.Values.FirstOrDefault(candidate =>
+                    IdentityMatches(candidate.ExecutableIdentity, process.Instance.ExecutableIdentity));
+                if (mapping is null)
+                {
+                    continue;
+                }
             }
 
-            var isBlacklisted = blacklisted.Contains(mapping.ExecutableIdentity);
+            var isBlacklisted = blacklisted.Any(identity => IdentityMatches(identity, process.Instance.ExecutableIdentity));
             if (isBlacklisted)
             {
                 hadBlacklisted = true;
@@ -336,6 +371,12 @@ public static class DecisionEngine
             }
 
             if (string.IsNullOrWhiteSpace(mapping.CategoryId))
+            {
+                hadUnknown = true;
+                continue;
+            }
+
+            if (IsInvalidCategory(state, mapping.CategoryId))
             {
                 hadUnknown = true;
                 continue;
@@ -394,6 +435,9 @@ public static class DecisionEngine
             .Select(candidates => candidates
                 .OrderByDescending(candidate => candidate.Priority)
                 .ThenByDescending(candidate => candidate.EvidenceRank)
+                .ThenBy(candidate => candidate.Instance.ExecutableIdentity, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(candidate => candidate.Instance.ProcessId)
+                .ThenBy(candidate => candidate.Instance.StartTimeUtc)
                 .First())
             .ToArray();
 
@@ -440,7 +484,8 @@ public static class DecisionEngine
 
         var matching = programScene.Sources
             .Where(source => source is not null && source.IsEffectivelyVisible &&
-                             string.Equals(source.ExecutableIdentity, identity, StringComparison.OrdinalIgnoreCase))
+                             source.ExecutableIdentity is not null &&
+                             IdentityMatches(source.ExecutableIdentity, identity))
             .ToArray();
         if (matching.Length == 0 || matching.Any(source => source.CaptureHintAmbiguous))
         {
@@ -451,6 +496,25 @@ public static class DecisionEngine
             ? CaptureEvidence.Unambiguous
             : CaptureEvidence.None;
     }
+
+    private static bool IdentityMatches(string configuredIdentity, string observedIdentity)
+    {
+        if (string.Equals(configuredIdentity.Trim(), observedIdentity.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // A basename rule is an explicit fallback for access-denied process
+        // inspection. Full-path rules remain exact so two same-named binaries
+        // in different directories cannot silently collapse into one mapping.
+        return !Path.IsPathRooted(configuredIdentity) &&
+               string.Equals(Path.GetFileName(configuredIdentity), Path.GetFileName(observedIdentity),
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsInvalidCategory(DecisionState state, string? categoryId) =>
+        !string.IsNullOrWhiteSpace(categoryId) &&
+        state.InvalidCategoryIds?.Contains(categoryId) == true;
 
     private static ObsSceneObservation? FindProgramScene(ObsObservation obs)
     {

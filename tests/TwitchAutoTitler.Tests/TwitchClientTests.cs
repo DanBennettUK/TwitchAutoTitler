@@ -160,7 +160,7 @@ public sealed class TwitchClientTests
             ValidateEndpoint = new Uri("https://fake.test/oauth/validate")
         });
 
-        await Assert.ThrowsAsync<TwitchProtocolException>(() => oauth.ValidateAsync("access-token"));
+        await Assert.ThrowsAsync<TwitchAuthorizationException>(() => oauth.ValidateAsync("access-token"));
     }
 
     [Fact]
@@ -172,7 +172,8 @@ public sealed class TwitchClientTests
             TokenEndpoint = new Uri("https://fake.test/oauth/token")
         });
 
-        var exception = await Assert.ThrowsAsync<TwitchHttpException>(() => oauth.ExchangeDeviceCodeAsync("device-code"));
+        var exception = await Assert.ThrowsAsync<TwitchHttpException>(() => oauth.ExchangeDeviceCodeAsync(
+            "device-code", new[] { "channel:manage:broadcast" }));
 
         Assert.Equal("authorization_pending", exception.ErrorCode);
         Assert.DoesNotContain("authorization_pending", exception.Message, StringComparison.Ordinal);
@@ -414,7 +415,7 @@ public sealed class TwitchClientTests
 
         public Task<TwitchDeviceCode> RequestDeviceCodeAsync(IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
-        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) => throw new NotSupportedException();
 
         public Task<TwitchTokenSet> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
         {

@@ -222,7 +222,7 @@ public sealed class TokenValidationSchedulerTests
             IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, CancellationToken cancellationToken = default) =>
+        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task<TwitchTokenSet> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)

@@ -97,6 +97,11 @@ public static class RuleValidation
                 errors.Add("Scene rule names must be non-empty and unique.");
             }
 
+            if (!Enum.IsDefined(rule.Action))
+            {
+                errors.Add($"Scene rule '{rule.SceneName}' has an unknown action.");
+            }
+
             if (rule.Action == SceneRuleAction.ForceCategory && string.IsNullOrWhiteSpace(rule.CategoryId))
             {
                 errors.Add($"Force category scene rule '{rule.SceneName}' has no category ID.");

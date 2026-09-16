@@ -199,6 +199,7 @@ public sealed class AutomationRuntimeTests
 
     private static AutomationRules Rules(params GameMapping[] mappings) => new()
     {
+        AutomationEnabled = true,
         StabilityDelay = TimeSpan.FromSeconds(15),
         Cooldown = TimeSpan.FromSeconds(60),
         MaxProcessAge = TimeSpan.FromSeconds(5),

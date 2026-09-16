@@ -20,3 +20,11 @@ public interface ITwitchObservationProvider
         DateTimeOffset observedAtUtc,
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>Optional cache hooks for a provider that records a confirmed writer update.</summary>
+public interface ITwitchObservationCache
+{
+    void RecordCategory(string categoryId, string? categoryName);
+
+    void Invalidate();
+}

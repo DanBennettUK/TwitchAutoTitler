@@ -12,7 +12,7 @@
     <StackPanel Margin="24">
         <TextBlock FontSize="18" FontWeight="SemiBold" Text="Device-code sign-in" />
         <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
-                   Text="Twitch will show a code. Open the activation page, enter the code, and authorize the app. This window closes when sign-in completes." />
+                   Text="Twitch will show a code. Open the activation page, enter the code, and authorize the app. Keep this window open while Twitch is completing sign-in; close it to cancel." />
         <TextBlock x:Name="UserCodeText" Margin="0,18,0,0" FontFamily="Consolas" FontSize="28"
                    FontWeight="Bold" Foreground="{StaticResource AccentBrush}"
                    HorizontalAlignment="Center" Text="waiting…" />

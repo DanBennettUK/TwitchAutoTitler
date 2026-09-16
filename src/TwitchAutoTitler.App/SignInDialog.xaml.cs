@@ -10,27 +10,29 @@ namespace TwitchAutoTitler.App;
 /// </summary>
 public partial class SignInDialog : System.Windows.Window
 {
-    private readonly TaskCompletionSource<bool> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
     public SignInDialog()
     {
         InitializeComponent();
-        Closed += (_, _) => _closed.TrySetResult(true);
     }
 
     /// <summary>
     /// Callback handed to the session. Shows the device code and verification
-    /// URI, then waits until the dialog is closed (user cancelled) or sign-in
-    /// finishes and the owner closes this dialog.
+    /// URI, then returns immediately so the session can poll while the dialog
+    /// stays responsive. The owner cancels the session when it is closed.
     /// </summary>
-    public async Task ShowUserCodeAsync(TwitchDeviceCode deviceCode)
+    public Task ShowUserCodeAsync(TwitchDeviceCode deviceCode)
     {
         UserCodeText.Text = deviceCode.UserCode;
         ExpiresText.Text = $"Code expires in {Math.Max(1, deviceCode.ExpiresInSeconds / 60)} minutes.";
         VerificationUri = deviceCode.VerificationUri;
 
-        Show();
-        await _closed.Task;
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        Activate();
+        return Task.CompletedTask;
     }
 
     public Uri VerificationUri { get; private set; } = new("https://www.twitch.tv/activate");

@@ -1,6 +1,6 @@
 # TwitchAutoTitler — implementation plan
 
-Status: approved 15 September 2026; M1 deterministic engine and synthetic preview checkpoint accepted with Luna (max reasoning). An M2-safe Twitch client foundation is reviewed, but M0 runtime integration gates and M2 live-write acceptance remain pending until demonstrated.
+Status: approved 15 September 2026; M1 deterministic engine and synthetic checkpoint accepted with Luna (max reasoning). The Windows companion, guarded M2 client foundation and fixture coverage are implemented, but M0 runtime integration gates and M2 live-write acceptance remain pending until demonstrated.
 
 ## 1. Product decision
 

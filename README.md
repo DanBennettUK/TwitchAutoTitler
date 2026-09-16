@@ -2,14 +2,14 @@
 
 A Windows companion for OBS that will keep Twitch's game category aligned with the selected game, with exclusions, priorities and manual controls.
 
-**Status:** M1 deterministic engine and preview UI checkpoint accepted; an M2-safe Twitch client foundation is reviewed. Live OBS/Twitch integration is not enabled.
+**Status:** M1 deterministic engine and the Windows companion foundation are implemented and fixture-tested. Automation writes are disabled by default; live OBS/Twitch acceptance remains pending.
 
 - [Approved plan](docs/PLAN.md)
 - [Acceptance record](docs/ACCEPTANCE.md)
 - [Read-only Windows probe](tools/M0Probe/README.md)
 - [M0 feasibility record](docs/FEASIBILITY.md)
 
-The Twitch foundation is intentionally not wired into the preview app. It has no credentials and performs no live requests until the M0 integration gates and the M2 coordinator safety review are complete.
+The app is wired for Twitch OAuth, OBS WebSocket observation, Windows process observation and guarded category updates. It performs no Twitch request until a public Client ID is configured and the user signs in. Category writes also require the explicit automation enable switch plus every OBS, live-channel, freshness, mapping and manual-hold gate.
 
 ## Development prerequisites
 
@@ -34,20 +34,20 @@ The SDK and build outputs are not committed. On another machine, install the mat
 
 Synthetic tests do not establish that a real game, OBS configuration or Twitch account works. Live integration evidence is tracked separately. No live category mutation has been performed during initial setup.
 
-## M1 build and test
+## Build and test
 
 The solution is [TwitchAutoTitler.sln](TwitchAutoTitler.sln). Build the cross-platform core and run its tests with the workspace SDK:
 
 ```powershell
 & ./.tools/dotnet/dotnet.exe restore TwitchAutoTitler.sln --configfile NuGet.Config
-& ./.tools/dotnet/dotnet.exe build src/TwitchAutoTitler.Core/TwitchAutoTitler.Core.csproj --no-restore
+& ./.tools/dotnet/dotnet.exe build TwitchAutoTitler.sln --no-restore
 & ./.tools/dotnet/dotnet.exe test tests/TwitchAutoTitler.Tests/TwitchAutoTitler.Tests.csproj --no-restore
 ```
 
-The WPF preview project targets `net10.0-windows` and may require an unrestricted Windows SDK lookup during build:
+The WPF companion project targets `net10.0-windows` and may require an unrestricted Windows SDK lookup during build:
 
 ```powershell
 & ./.tools/dotnet/dotnet.exe build src/TwitchAutoTitler.App/TwitchAutoTitler.App.csproj --no-restore
 ```
 
-The preview window labels all sample input as synthetic and never authenticates, persists fixture mappings, or writes to Twitch.
+The test project uses synthetic observations and never performs live Twitch mutations. The packaged WPF/tray app is the runtime path; live integration evidence is tracked separately from fixture results.
