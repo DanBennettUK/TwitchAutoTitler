@@ -7,7 +7,8 @@ The approved specification is [PLAN.md](PLAN.md). This file records orchestrator
 - M0: partial evidence accepted. SDK 10.0.401; Windows build 26100 x64; OBS 32.2.1 installed but not running. Two-game, OBS and Twitch live checks remain pending.
 - M1: accepted as a deterministic core and synthetic preview checkpoint. No live provider writes are included.
 - M2: safe Twitch client foundation reviewed, and the category update coordinator plus DPAPI token store are now code-reviewed with fixture tests. The milestone is still not accepted: no live authentication, read, or write was performed; application wiring, live gates and real Twitch authorization remain pending.
-- M3–M4: not accepted.
+- M3: code-complete pending manual gate. All three screens, tray controls, setup guidance, configuration backup/recovery and self-contained packaging are implemented; the manual exercise gate (game A → B, alt-tab, OBS stop/start, disconnect/reconnect, manual Twitch edit, 60-minute resource run) and interactive UI verification remain pending on a machine with live OBS and Twitch credentials.
+- M4: not accepted. Packaging exists; fresh-machine launch, sleep/resume, expired-authorization, migration, keyboard navigation, scaling, license checks and the support matrix remain pending.
 - Twitch developer application and user sign-in: pending.
 - Live Twitch mutation: not performed.
 - Remote repository: not configured; commits are local.
