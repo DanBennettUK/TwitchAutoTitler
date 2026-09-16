@@ -19,6 +19,8 @@ public sealed class TrayHost : IDisposable
     private readonly ToolStripMenuItem _pauseItem;
     private SettingsWindow? _settingsWindow;
     private AutomationLoop? _loop;
+    private CancellationTokenSource? _validationCancellationTokenSource;
+    private Task? _validationTask;
     private bool _disposed;
 
     public TrayHost(CompositionRoot composition, AppRuntime? runtime)
@@ -90,7 +92,47 @@ public sealed class TrayHost : IDisposable
             UpdateStatus("Twitch is not connected — sign in from settings.", warn: true);
         }
 
+        StartTokenValidationSchedule(runtime);
         _loop.Start();
+    }
+
+    /// <summary>
+    /// Runs the hourly token-validation schedule (PLAN.md §6): one validation at
+    /// startup, then a check every 15 minutes that validates only when the hour
+    /// has elapsed. A reconnect-required outcome surfaces as a warning.
+    /// </summary>
+    private void StartTokenValidationSchedule(AppRuntime runtime)
+    {
+        var scheduler = runtime.GetOrCreateValidationScheduler();
+        _validationCancellationTokenSource = new CancellationTokenSource();
+        var token = _validationCancellationTokenSource.Token;
+        _validationTask = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    var outcome = await scheduler.TickAsync(token);
+                    if (outcome == TokenValidationOutcome.ReconnectRequired)
+                    {
+                        UpdateStatus("Twitch authorization was revoked — sign in again from settings.", warn: true);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(15), token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+        }, token);
     }
 
     private async Task TogglePauseAsync()
@@ -129,8 +171,20 @@ public sealed class TrayHost : IDisposable
     private void Quit()
     {
         _notifyIcon.Visible = false;
+        _validationCancellationTokenSource?.Cancel();
         System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeAsync(async () =>
         {
+            if (_validationTask is not null)
+            {
+                try
+                {
+                    await _validationTask;
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
             if (_loop is not null)
             {
                 await _loop.DisposeAsync();

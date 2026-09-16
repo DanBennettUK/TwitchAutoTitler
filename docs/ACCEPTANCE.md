@@ -124,3 +124,16 @@ This checkpoint remains code-level evidence only. M2 is still unaccepted pending
 - No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fixture-based plus a zero-warning build. The UI has not been interactively exercised on this host (no .NET 10 system runtime; same launch caveat as M1).
 
 This checkpoint remains code-level evidence only. M3 is not accepted: the UI has not been manually exercised, and the M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in) remain pending. The hourly token validation schedule from PLAN.md §6 is still unimplemented.
+
+## Hourly token validation schedule review — 16 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --configfile NuGet.Config`): succeeded with zero warnings/errors.
+- Core test run: 83 passed, 0 failed, 0 skipped (was 74 at the previous checkpoint).
+- Added `TokenValidationOutcome` and `TokenValidationScheduler` (Core): implements the PLAN.md §6 requirement to validate tokens at startup and hourly. The scheduler is passive and fixture-testable with a fake clock — a tick validates when due (immediately at startup, then once per interval, default one hour), records the last successful validation, and never throws.
+- Added `TwitchSession.ValidateNowAsync`: validates the current access token; on 401 it refreshes exactly once through the existing serialized refresh coordinator and re-validates the replacement; if that also fails the session is disconnected and `ReconnectRequired` is returned (writes stop; the UI shows reconnect). Transient HTTP/protocol/transport failures keep the session and return `ValidationUnavailable` for retry on the next cycle.
+- New fixture tests cover: immediate startup validation, no revalidation within the interval, revalidation after the interval elapses, 401 → refresh-once → revalidate success, revoked token (both validations 401) → disconnect and reconnect-required, transient failure keeps the session and the next tick retries, not-connected session reports without network, unexpected exception survival, and forced revalidation via `Invalidate()`.
+- One compile defect was found and fixed during review: the inner re-validation catch referenced the outer exception variable in its pattern; it now matches the inner exception.
+- App wiring: `AppRuntime.GetOrCreateValidationScheduler()` builds the scheduler lazily; `TrayHost` runs a background validation cycle (startup validation, then a 15-minute check that validates only when the hour has elapsed) and surfaces a reconnect-required outcome as a tray warning. Quit cancels and awaits the validation task before disposing the loop.
+- No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-OAuth fixture based.
+
+This checkpoint remains code-level evidence only. The M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in) remain pending, and the UI has still not been interactively exercised on this host. With the §6 schedule implemented, the remaining plan work is: real process/OBS observation providers (M0 live-gate scope), interactive UI verification, and release packaging.

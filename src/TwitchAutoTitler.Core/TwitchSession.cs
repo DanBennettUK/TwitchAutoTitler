@@ -112,6 +112,64 @@ public class TwitchSession
         return true;
     }
 
+    /// <summary>
+    /// Validates the current access token against Twitch (the hourly requirement).
+    /// On a 401 the token is refreshed exactly once and re-validated; if that also
+    /// fails the session is disconnected and a reconnect is required. Transient
+    /// failures keep the session and are reported for retry on the next cycle.
+    /// </summary>
+    public async Task<TokenValidationOutcome> ValidateNowAsync(CancellationToken cancellationToken = default)
+    {
+        if (AccessToken is null)
+        {
+            Raise(null, false, "No Twitch authorization. Sign in to connect.");
+            return TokenValidationOutcome.NotConnected;
+        }
+
+        try
+        {
+            var validation = await _oauthClient.ValidateAsync(AccessToken, cancellationToken);
+            validation.RequireScopes(_requiredScopes);
+            BroadcasterId = validation.UserId;
+            BroadcasterLogin = validation.Login;
+            Raise(validation.Login, true, $"Token validated; connected as {validation.Login}.");
+            return TokenValidationOutcome.Connected;
+        }
+        catch (TwitchHttpException exception) when (exception.IsUnauthorized)
+        {
+            if (await TryRefreshAsync(cancellationToken) && AccessToken is not null)
+            {
+                try
+                {
+                    var validation = await _oauthClient.ValidateAsync(AccessToken, cancellationToken);
+                    validation.RequireScopes(_requiredScopes);
+                    BroadcasterId = validation.UserId;
+                    BroadcasterLogin = validation.Login;
+                    Raise(validation.Login, true, $"Token refreshed; connected as {validation.Login}.");
+                    return TokenValidationOutcome.RefreshedAndConnected;
+                }
+                catch (Exception inner) when (
+                    inner is TwitchHttpException or TwitchProtocolException or TwitchTransportException)
+                {
+                    // Fall through to the reconnect-required state below.
+                }
+            }
+
+            AccessToken = null;
+            BroadcasterId = null;
+            BroadcasterLogin = null;
+            Raise(null, false, "Twitch authorization was revoked or expired. Sign in again to reconnect.");
+            return TokenValidationOutcome.ReconnectRequired;
+        }
+        catch (Exception exception) when (
+            exception is TwitchHttpException or TwitchProtocolException or TwitchTransportException)
+        {
+            // Transient failure: keep the session; the next validation cycle retries.
+            Raise(BroadcasterLogin, IsConnected, $"Token validation could not complete: {exception.Message}");
+            return TokenValidationOutcome.ValidationUnavailable;
+        }
+    }
+
     public async Task SignOutAsync(CancellationToken cancellationToken = default)
     {
         await _tokenStore.DeleteAsync(cancellationToken);

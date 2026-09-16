@@ -111,6 +111,7 @@ public sealed record AppRuntime(
     string RulesPath)
 {
     private AutomationLoop? _loop;
+    private TokenValidationScheduler? _validationScheduler;
 
     /// <summary>
     /// Lazily builds the automation loop on first use so the UI can construct
@@ -133,6 +134,22 @@ public sealed record AppRuntime(
             new RuleConfigurationStore(),
             RulesPath);
         return _loop;
+    }
+
+    /// <summary>
+    /// Lazily builds the hourly token-validation scheduler (PLAN.md §6: validate
+    /// at startup and hourly; on revoked authorization stop writes and show
+    /// reconnect).
+    /// </summary>
+    public TokenValidationScheduler GetOrCreateValidationScheduler()
+    {
+        if (_validationScheduler is not null)
+        {
+            return _validationScheduler;
+        }
+
+        _validationScheduler = new TokenValidationScheduler(Session);
+        return _validationScheduler;
     }
 
     public Task ClearManualHoldAsync() => GetOrCreateLoop().ClearManualHoldAsync();
