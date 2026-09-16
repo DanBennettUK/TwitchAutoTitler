@@ -95,3 +95,17 @@ This checkpoint remains code-level evidence only. M2 is still unaccepted pending
 - No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-provider fixture based.
 
 This checkpoint remains code-level evidence only. M2 is still unaccepted pending the M0 live gates and WPF application wiring (tray, screens, composition).
+
+## M2 session, adapter and loop wiring review — 16 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --configfile NuGet.Config`): succeeded with zero warnings/errors. The App project now targets `net10.0-windows10.0.26100.0` to match the Infrastructure project's Windows SDK requirement and references it.
+- Core test run: 69 passed, 0 failed, 0 skipped (was 59 at the previous checkpoint).
+- Added `TwitchObservationAdapter` (Core): converts channel/live API reads into the engine-facing `TwitchObservation`, with a bounded cache so a failed poll degrades to a stale observation (the engine's staleness gate then blocks writes) and an explicit unauthorized state so a 401 shows reconnect-required rather than a stale snapshot.
+- Added `TwitchSession` (Core): token restore with validation and scope checks, device-code sign-in with a UI callback for the user code, single refresh through the token refresh coordinator, and sign-out that deletes stored credentials. State changes surface through an event.
+- Added `AutomationLoop` (Core): timer-driven host that loads rules from disk (pins never restored from storage), skips ticks while a previous tick runs, requires a connected session, and never throws — unexpected failures surface as blocked decisions.
+- Added `CompositionRoot` (App): reads the public client ID from LocalAppData, builds the OAuth client, API client, DPAPI token store, refresh coordinator, update coordinator and observation adapter. Construction performs no network I/O; returns null when no client ID is configured so the UI can show setup guidance.
+- New fixture tests cover: adapter success/offline/unauthorized/transport-degradation/no-cache states, loop no-rules/no-session/pending-tick/invalid-rules-error/unexpected-failure-survival paths.
+- Test defects fixed during review: the unexpected-failure fixture only ticked once (the first tick is legitimately pending, so the write never fired); it now advances fake time past the stability delay and asserts the second tick surfaces the blocked decision.
+- No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-provider fixture based.
+
+This checkpoint remains code-level evidence only. M2 is still unaccepted pending the M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in). The remaining M2-adjacent work is the WPF UI surface (tray, screens, sign-in dialog) and the hourly token validation schedule, which belong to the M3 usability scope.
