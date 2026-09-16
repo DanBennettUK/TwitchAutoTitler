@@ -6,7 +6,7 @@ The approved specification is [PLAN.md](PLAN.md). This file records orchestrator
 
 - M0: partial evidence accepted. SDK 10.0.401; Windows build 26100 x64; OBS 32.2.1 installed but not running. Two-game, OBS and Twitch live checks remain pending.
 - M1: accepted as a deterministic core and synthetic preview checkpoint. No live provider writes are included.
-- M2: safe Twitch client foundation reviewed, but the milestone is not accepted. No live authentication, read, or write was performed; coordinator/application integration, secure DPAPI storage, live gates, readback and retry behavior remain pending.
+- M2: safe Twitch client foundation reviewed, and the category update coordinator plus DPAPI token store are now code-reviewed with fixture tests. The milestone is still not accepted: no live authentication, read, or write was performed; application wiring, live gates and real Twitch authorization remain pending.
 - M3–M4: not accepted.
 - Twitch developer application and user sign-in: pending.
 - Live Twitch mutation: not performed.
@@ -72,3 +72,15 @@ M1 is accepted for the core and synthetic preview scope. It does not satisfy the
 - No Twitch credentials were supplied or stored. No live Twitch request or category mutation was made.
 
 This checkpoint is code-level evidence only. M0 remains blocked on a controlled public-client sign-in and OBS/runtime proof; M2 remains unaccepted until its coordinator and live-write gates are exercised safely.
+
+## M2 coordinator and DPAPI store review — 16 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --configfile NuGet.Config`): succeeded with zero warnings/errors, now including the new `TwitchAutoTitler.Infrastructure` project.
+- Core test run: 51 passed, 0 failed, 0 skipped (was 40 at the previous checkpoint).
+- Added `CategoryUpdateCoordinator`: single-writer semaphore gate with newer-desired-state coalescing, fresh preflight channel read, skip-if-already-current, external-change manual hold before any write, 401 → refresh exactly once then retry, 403 → stop without refresh, 429/5xx → bounded retry without readback, uncertain write (transport failure) → readback decides (match → confirmed, differ → manual hold), maximum 3 write attempts and 3 readback attempts.
+- Added `DpapiTokenStore` in Infrastructure: DPAPI CurrentUser protection with entropy, atomic write with `.bak` backup, corrupt ciphertext returns null. Fixture-tested only; no real credentials were stored.
+- New fixture tests cover: skip-when-current, external-change hold, confirmed write via readback, 401 refresh-once, second-401 stop, 403 no-refresh, 429 bounded retry, timeout-with-server-applied-change readback, differing-value-after-uncertain-write hold (no retry loop), concurrent apply coalescing (deterministic via gated fake), and missing-token no-network guard.
+- Two test defects were found and fixed during review: the uncertain-write fixture previously returned HTTP 200 for the PATCH (so no transport exception was raised), and the concurrency fixture was racy (the first call could finish before the second started); it now blocks the first write on a task-completion source so the second call deterministically observes a busy gate.
+- No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-HTTP fixture based.
+
+This checkpoint remains code-level evidence only. M2 is still unaccepted pending the M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in) and application wiring.
