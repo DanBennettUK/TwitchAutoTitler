@@ -166,3 +166,9 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
 - New fixture tests use a scripted fake `WebSocket` that replays Hello/Identified and request responses: identify without auth, identify with computed authentication, missing password rejection, populated snapshot mapping (streaming state, program/preview scenes, capture identity hints, ambiguity flags), not-connected degradation, failed-request degradation, event-frame skipping, nested-scene mapping, and disabled scene items.
 - App wiring: `CompositionRoot.GetOrCreateLoop()` now builds the runtime with `ObsObservationAdapter` in place of `StubObsProvider`; the Settings Connections tab text was updated to describe the active OBS WebSocket integration and how to enable the obs-websocket server. The test project now references Infrastructure and targets the same Windows TFM.
 - No live OBS connection, Twitch request, credential, or OBS mutation was involved; all protocol evidence is fixture based. The M0 OBS live gate (a real OBS session proving scene/capture evidence end-to-end) remains pending.
+
+## Stub provider cleanup — 16 September 2026
+
+- Full solution build: succeeded with zero warnings/errors; 92 tests passed, 0 failed.
+- Removed `src/TwitchAutoTitler.App/StubProviders.cs`: both stubs are now fully replaced by real providers (`WindowsProcessObservationProvider` and `ObsObservationAdapter` in `CompositionRoot.GetOrCreateLoop()`), and no remaining code referenced them.
+- No behavior change; the automation loop's offline behavior is unchanged because the real OBS adapter degrades to the same disconnected observation the stub produced.
