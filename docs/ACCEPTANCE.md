@@ -84,3 +84,14 @@ This checkpoint is code-level evidence only. M0 remains blocked on a controlled 
 - No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-HTTP fixture based.
 
 This checkpoint remains code-level evidence only. M2 is still unaccepted pending the M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in) and application wiring.
+
+## M2 automation runtime review — 16 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --configfile NuGet.Config`): succeeded with zero warnings/errors.
+- Core test run: 59 passed, 0 failed, 0 skipped (was 51 at the previous checkpoint).
+- Added `AutomationRuntime` in Core: one automation cycle gathers provider snapshots (Twitch, OBS, processes), evaluates the deterministic engine, and executes a recommended change through the single-writer coordinator. Provider failures block the cycle and drop pending work; a write already in flight prevents stale follow-up writes; confirmed writes record the automatic change (cooldown baseline) and refresh the external-change observation; uncertain writes enter manual hold; coordinator exceptions clear the in-flight marker and block without state advance.
+- New fixture tests cover: blocked decision performs no write, recommend-change executes write and records automatic change, confirmed write starts cooldown for the next tick, provider failure blocks and drops pending, write-in-flight prevents stale follow-up, uncertain write enters manual hold, already-current refreshes baseline without cooldown, and coordinator exception clears in-flight state.
+- Three test defects were found and fixed during review: the fake writer was not wired to the fake Twitch provider (readback never saw the applied write), two fixtures did not simulate the server applying the change (readback still reported the old category), and the cooldown fixture re-requested the already-current category so the engine correctly returned already-current before the cooldown check — it now launches a higher-priority game B mid-test so the cooldown gate is genuinely exercised.
+- No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-provider fixture based.
+
+This checkpoint remains code-level evidence only. M2 is still unaccepted pending the M0 live gates and WPF application wiring (tray, screens, composition).
