@@ -109,3 +109,18 @@ This checkpoint remains code-level evidence only. M2 is still unaccepted pending
 - No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fake-provider fixture based.
 
 This checkpoint remains code-level evidence only. M2 is still unaccepted pending the M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in). The remaining M2-adjacent work is the WPF UI surface (tray, screens, sign-in dialog) and the hourly token validation schedule, which belong to the M3 usability scope.
+
+## M3 UI surface review — 16 September 2026
+
+- Full solution build (`TwitchAutoTitler.sln --configfile NuGet.Config`): succeeded with zero warnings/errors, including the WPF App project with `UseWindowsForms` enabled for the tray icon.
+- Core test run: 74 passed, 0 failed, 0 skipped (was 69 at the previous checkpoint).
+- Added `StatusText` (Core): pure formatters turning session state, tick results and Twitch observations into the short status lines shown by the tray and Status screen; covered by 5 new fixture tests.
+- Added `TrayHost` (App): tray icon with the plan's menu (status line, open settings, pause/resume, quit), double-click opens settings, all UI mutations marshalled to the WPF dispatcher. Pause/resume flips `Paused` in rules.json; quit disposes the loop and icon.
+- Added `SettingsWindow` (App): the three plan screens as tabs — Status (current decision, Twitch state, resume-after-manual-hold, reload rules, recent-activity log), Games & rules (rules.json path, summary counts, open-in-notepad), Connections (Twitch sign-in/sign-out, OBS and process provider placeholders labelled as M0 live-gate work).
+- Added `SignInDialog` (App): device-code dialog showing the user code, expiry and a button that opens the verification URI; its `ShowUserCodeAsync` callback is passed to `TwitchSession.SignInAsync`.
+- Added `StubProcessProvider`/`StubObsProvider` (App): explicit placeholders reporting no processes and OBS disconnected, so the engine blocks all writes until the M0 live gate wires real providers.
+- `AppRuntime` now owns the `AutomationLoop` lazily (`GetOrCreateLoop`) so the tray host and settings window share one loop instance; `ClearManualHoldAsync` added to `AutomationLoop` for the resume-after-hold button.
+- The M1 preview-only `MainWindow` was removed; `App.xaml` uses `ShutdownMode="OnExplicitShutdown"` so the app lives in the tray.
+- No live Twitch request, credential, client secret or OBS mutation was involved; all evidence is fixture-based plus a zero-warning build. The UI has not been interactively exercised on this host (no .NET 10 system runtime; same launch caveat as M1).
+
+This checkpoint remains code-level evidence only. M3 is not accepted: the UI has not been manually exercised, and the M0 live gates (two-game proof, OBS live session, Twitch public-client sign-in) remain pending. The hourly token validation schedule from PLAN.md §6 is still unimplemented.

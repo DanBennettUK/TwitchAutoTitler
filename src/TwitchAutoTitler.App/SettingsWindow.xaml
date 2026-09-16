@@ -1,0 +1,113 @@
+<Window x:Class="TwitchAutoTitler.App.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="TwitchAutoTitler — Settings"
+        Width="780"
+        Height="600"
+        MinWidth="640"
+        MinHeight="480"
+        Background="{StaticResource PageBrush}"
+        Foreground="{StaticResource TextBrush}"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0">
+            <TextBlock FontSize="24" FontWeight="SemiBold" Text="TwitchAutoTitler" />
+            <TextBlock x:Name="StatusLine" Margin="0,6,0,0" TextWrapping="Wrap"
+                       Foreground="{StaticResource MutedBrush}"
+                       Text="Starting…" />
+        </StackPanel>
+
+        <TabControl Grid.Row="2" Margin="0,18,0,0" Background="Transparent"
+                    BorderBrush="#374151" SelectionChanged="Tab_SelectionChanged">
+            <TabItem Header="Status">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="4,16,4,4">
+                    <StackPanel>
+                        <Border Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="Automation" />
+                                <TextBlock x:Name="DecisionText" Margin="0,10,0,0" TextWrapping="Wrap"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           Text="No tick has run yet." />
+                                <TextBlock x:Name="TwitchStateText" Margin="0,8,0,0" TextWrapping="Wrap"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           Text="Twitch state is unknown until the first tick." />
+                                <StackPanel Margin="0,16,0,0" Orientation="Horizontal">
+                                    <Button Padding="14,7" Background="{StaticResource AccentBrush}" Foreground="#111827"
+                                            Click="ResumeHold_Click" Content="Resume after manual hold" />
+                                    <Button Margin="12,0,0,0" Padding="14,7" Background="#374151" Foreground="{StaticResource TextBrush}"
+                                            Click="ReloadRules_Click" Content="Reload rules" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                        <Border Margin="0,16,0,0" Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="Recent activity" />
+                                <ListBox x:Name="ActivityList" Margin="0,10,0,0" Height="180"
+                                         Background="#111827" Foreground="{StaticResource MutedBrush}"
+                                         BorderBrush="#374151" FontFamily="Consolas" FontSize="12" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem x:Name="RulesTabItem" Header="Games &amp; rules">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="4,16,4,4">
+                    <StackPanel>
+                        <TextBlock TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
+                                   Text="Rules are stored as rules.json in the app data folder. Edit the file, then reload. Pins are never restored from storage." />
+                        <TextBlock x:Name="RulesPathText" Margin="0,10,0,0" TextWrapping="Wrap"
+                                   Foreground="{StaticResource MutedBrush}" FontFamily="Consolas" FontSize="12" />
+                        <TextBlock x:Name="RulesSummaryText" Margin="0,12,0,0" TextWrapping="Wrap"
+                                   Foreground="{StaticResource MutedBrush}"
+                                   Text="Rules have not been loaded yet." />
+                        <Button Margin="0,16,0,0" Padding="14,7" HorizontalAlignment="Left"
+                                Background="{StaticResource AccentBrush}" Foreground="#111827"
+                                Click="OpenRulesFile_Click" Content="Open rules.json" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="Connections">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="4,16,4,4">
+                    <StackPanel>
+                        <Border Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="Twitch" />
+                                <TextBlock x:Name="TwitchConnectionText" Margin="0,10,0,0" TextWrapping="Wrap"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           Text="Not connected." />
+                                <StackPanel Margin="0,14,0,0" Orientation="Horizontal">
+                                    <Button Padding="14,7" Background="{StaticResource AccentBrush}" Foreground="#111827"
+                                            Click="SignIn_Click" Content="Sign in with Twitch…" />
+                                    <Button Margin="12,0,0,0" Padding="14,7" Background="#374151" Foreground="{StaticResource TextBrush}"
+                                            Click="SignOut_Click" Content="Sign out" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                        <Border Margin="0,16,0,0" Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="OBS" />
+                                <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
+                                           Text="OBS WebSocket integration is part of the M0 live gate and is not wired in this build. The automation loop blocks writes until OBS is connected." />
+                            </StackPanel>
+                        </Border>
+                        <Border Margin="0,16,0,0" Padding="14" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="Process provider" />
+                                <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
+                                           Text="Live process observation is part of the M0 live gate and is not wired in this build. The automation loop blocks writes until a process provider is connected." />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

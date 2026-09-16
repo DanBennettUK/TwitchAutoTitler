@@ -88,7 +88,7 @@ public sealed class CompositionRoot
             () => session.AccessToken ?? string.Empty,
             () => session.BroadcasterId ?? string.Empty);
 
-        return new AppRuntime(session, twitchAdapter, coordinator, apiClient);
+        return new AppRuntime(session, twitchAdapter, coordinator, apiClient, RulesPath);
     }
 
     private static HttpMessageHandler oAuthHandler() => new SocketsHttpHandler
@@ -107,4 +107,35 @@ public sealed record AppRuntime(
     TwitchSession Session,
     TwitchObservationAdapter TwitchAdapter,
     CategoryUpdateCoordinator Coordinator,
-    ITwitchApiReader ApiReader);
+    ITwitchApiReader ApiReader,
+    string RulesPath)
+{
+    private AutomationLoop? _loop;
+
+    /// <summary>
+    /// Lazily builds the automation loop on first use so the UI can construct
+    /// the runtime before the tray host starts ticking.
+    /// </summary>
+    public AutomationLoop GetOrCreateLoop()
+    {
+        if (_loop is not null)
+        {
+            return _loop;
+        }
+
+        _loop = new AutomationLoop(
+            new AutomationRuntime(
+                new StubProcessProvider(),
+                new StubObsProvider(),
+                TwitchAdapter,
+                Coordinator),
+            Session,
+            new RuleConfigurationStore(),
+            RulesPath);
+        return _loop;
+    }
+
+    public Task ClearManualHoldAsync() => GetOrCreateLoop().ClearManualHoldAsync();
+
+    public Task ReloadRulesAsync() => GetOrCreateLoop().ReloadRulesAsync();
+}

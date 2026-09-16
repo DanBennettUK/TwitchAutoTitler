@@ -60,6 +60,17 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Clears a manual hold and drops the remembered external category so the
+    /// next tick takes a fresh baseline instead of re-triggering the hold.
+    /// </summary>
+    public Task ClearManualHoldAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _state = _state with { ManualHold = false, LastObservedCategoryId = null, Pending = null };
+        return Task.CompletedTask;
+    }
+
     public void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
