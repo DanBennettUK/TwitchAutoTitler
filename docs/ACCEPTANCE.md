@@ -148,3 +148,9 @@ This checkpoint remains code-level evidence only. The M0 live gates (two-game pr
 - No Twitch request, credential, or OBS mutation was involved; the probe only read local process metadata.
 
 This checkpoint remains code-level evidence only. The M0 live gates remain pending: the two-game process proof (requires two actual games running), the OBS WebSocket adapter and live session, and Twitch public-client sign-in. The remaining plan work after those is interactive UI verification and release packaging.
+
+## Settings connections text update — 16 September 2026
+
+- Full solution build: succeeded with zero warnings/errors; 83 tests passed.
+- The Connections screen now states that live Windows process observation is active (accurate after the previous stage) and keeps the OBS placeholder text pending the WebSocket adapter.
+- No behavior change; documentation-only commit `f1a2cf5`.
