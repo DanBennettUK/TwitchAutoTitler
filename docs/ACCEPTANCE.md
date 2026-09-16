@@ -172,3 +172,11 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
 - Full solution build: succeeded with zero warnings/errors; 92 tests passed, 0 failed.
 - Removed `src/TwitchAutoTitler.App/StubProviders.cs`: both stubs are now fully replaced by real providers (`WindowsProcessObservationProvider` and `ObsObservationAdapter` in `CompositionRoot.GetOrCreateLoop()`), and no remaining code referenced them.
 - No behavior change; the automation loop's offline behavior is unchanged because the real OBS adapter degrades to the same disconnected observation the stub produced.
+
+## Configuration backup recovery review — 16 September 2026
+
+- Full solution build: succeeded with zero warnings/errors.
+- Test run: 95 passed, 0 failed, 0 skipped (was 92; 3 new recovery tests).
+- Added backup recovery to `AutomationLoop` (PLAN.md §7: "versioned JSON configuration under LocalAppData with atomic replacement and a recoverable backup"): when the primary `rules.json` fails to load or validate, the loop now attempts to load `rules.json.bak` — the file `RuleConfigurationStore.SaveAsync` already writes on every save. Recovery never overwrites the primary file; the next successful save does. A new `RulesRecovered` event reports successful recovery, and the existing `RulesError` event still surfaces the primary failure (plus a distinct message when the backup itself is also unreadable).
+- New fixture tests: corrupt primary with a valid backup recovers and continues ticking; corrupt primary without a backup stays unloaded with no recovery event; corrupt primary and corrupt backup surface both failures. One test defect was found and fixed during review: the store only writes a backup when a prior primary exists, so the fixture saves twice to produce the pair.
+- No live Twitch request, credential, or OBS mutation was involved; all evidence is fixture based.

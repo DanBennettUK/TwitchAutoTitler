@@ -67,6 +67,96 @@ public sealed class AutomationLoopTests
     }
 
     [Fact]
+    public async Task CorruptRulesFileRecoversFromBackup()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var rulesPath = Path.Combine(directory, "rules.json");
+            var backupPath = $"{rulesPath}.bak";
+            var rules = new AutomationRules
+            {
+                Mappings = new[] { new GameMapping("game-a.exe", "Game A", "1", "Category 1") }
+            };
+            // Produce a valid primary + backup pair (the first save has no prior
+            // file to back up; the second save copies it), then corrupt the primary.
+            var store = new RuleConfigurationStore();
+            await store.SaveAsync(rulesPath, rules);
+            await store.SaveAsync(rulesPath, rules);
+            Assert.True(File.Exists(backupPath));
+            await File.WriteAllTextAsync(rulesPath, "{ corrupted");
+
+            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var errors = new List<string>();
+            var recoveries = new List<string>();
+            loop.RulesError += errors.Add;
+            loop.RulesRecovered += recoveries.Add;
+
+            await loop.TickOnceAsync();
+
+            var recovery = Assert.Single(recoveries);
+            Assert.Contains("recovered from backup", recovery);
+            Assert.Single(errors); // The primary failure is still surfaced.
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CorruptRulesWithoutBackupStaysUnloaded()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var rulesPath = Path.Combine(directory, "rules.json");
+            await File.WriteAllTextAsync(rulesPath, "{ corrupted");
+            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var recoveries = new List<string>();
+            loop.RulesRecovered += recoveries.Add;
+
+            await loop.TickOnceAsync();
+
+            Assert.Empty(recoveries);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CorruptBackupReportsBothFailures()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var rulesPath = Path.Combine(directory, "rules.json");
+            await File.WriteAllTextAsync(rulesPath, "{ corrupted");
+            await File.WriteAllTextAsync($"{rulesPath}.bak", "{ also corrupted");
+            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var errors = new List<string>();
+            var recoveries = new List<string>();
+            loop.RulesError += errors.Add;
+            loop.RulesRecovered += recoveries.Add;
+
+            await loop.TickOnceAsync();
+
+            Assert.Empty(recoveries);
+            Assert.Equal(2, errors.Count);
+            Assert.Contains("Backup configuration also failed", errors[1]);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task LoopSurvivesUnexpectedTickFailure()
     {
         var (loop, writer, _) = CreateLoop(withRules: true, connectedSession: true, throwOnTick: true);

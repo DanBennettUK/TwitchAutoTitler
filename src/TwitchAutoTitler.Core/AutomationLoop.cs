@@ -44,6 +44,12 @@ public sealed class AutomationLoop : IAsyncDisposable
     /// <summary>Raised when rules could not be loaded or validated.</summary>
     public event Action<string>? RulesError;
 
+    /// <summary>
+    /// Raised when rules were recovered from the backup file after the primary
+    /// configuration failed to load or validate.
+    /// </summary>
+    public event Action<string>? RulesRecovered;
+
     public bool IsRunning => _loopTask is not null && !_loopTask.IsCompleted;
 
     /// <summary>Reloads rules from disk; a pin is never restored from storage.</summary>
@@ -57,6 +63,33 @@ public sealed class AutomationLoop : IAsyncDisposable
         {
             _rules = null;
             RulesError?.Invoke($"Rules could not be loaded: {exception.Message}");
+            await TryRecoverFromBackupAsync(exception.Message, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Attempts to restore the last known-good configuration from the `.bak`
+    /// file written by every save (PLAN.md §7: recoverable backup). Recovery
+    /// never overwrites the primary file; the next successful save does.
+    /// </summary>
+    private async Task TryRecoverFromBackupAsync(string primaryError, CancellationToken cancellationToken)
+    {
+        var backupPath = $"{_rulesPath}.bak";
+        if (!File.Exists(backupPath))
+        {
+            return;
+        }
+
+        try
+        {
+            _rules = await _ruleStore.LoadAsync(backupPath, cancellationToken);
+            RulesRecovered?.Invoke(
+                $"Rules recovered from backup after the primary configuration failed ({primaryError}).");
+        }
+        catch (Exception backupException) when (
+            backupException is IOException or InvalidDataException or JsonException)
+        {
+            RulesError?.Invoke($"Backup configuration also failed to load: {backupException.Message}");
         }
     }
 
