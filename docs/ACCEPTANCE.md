@@ -242,7 +242,7 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
   process, no matching OBS/TwitchAutoTitler process, and protected-process
   results reported as `error,access-denied` without aborting.
 - The self-contained `win-x64` publish completed after a runtime-specific
-  restore into a fresh output: 479 files, 206,674,937 bytes, app file version
+  restore into a fresh output: 479 files, 206,688,325 bytes, app file version
   0.1.0.0.
 - Launching the published executable succeeded. A second simultaneous launch
   exited immediately because of the single-instance mutex; the first test

@@ -50,7 +50,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
 - SDK: 10.0.401, vendored under `.tools/dotnet/`.
 - **Current state: build succeeds with 0 warnings / 0 errors; 138/138 tests pass.**
 - Self-contained publish verified from a fresh win-x64 output: 479 files,
-  206,674,937 bytes, `TwitchAutoTitler.App.exe` file version 0.1.0.0. Live
+  206,688,325 bytes, `TwitchAutoTitler.App.exe` file version 0.1.0.0. Live
   Twitch/OBS behavior is not implied by a successful package build.
 
 ## 3. Milestone status (per PLAN §8)
