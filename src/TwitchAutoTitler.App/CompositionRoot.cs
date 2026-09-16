@@ -1,0 +1,110 @@
+using System.IO;
+using System.Net.Http;
+using TwitchAutoTitler.Core;
+using TwitchAutoTitler.Infrastructure;
+
+namespace TwitchAutoTitler.App;
+
+/// <summary>
+/// Composition root: builds the Twitch session, observation adapter, and update
+/// coordinator from local configuration. Constructing this class performs no
+/// network I/O; connections happen only when the user signs in or a tick runs.
+/// </summary>
+public sealed class CompositionRoot
+{
+    public const string DefaultClientIdSettingName = "TwitchClientId";
+
+    private readonly string _dataDirectory;
+
+    public CompositionRoot(string? dataDirectory = null)
+    {
+        _dataDirectory = dataDirectory
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TwitchAutoTitler");
+        Directory.CreateDirectory(_dataDirectory);
+    }
+
+    public string DataDirectory => _dataDirectory;
+
+    public string RulesPath => Path.Combine(_dataDirectory, "rules.json");
+
+    public string ClientIdPath => Path.Combine(_dataDirectory, "client-id.txt");
+
+    /// <summary>Reads the public client ID from local settings, or null when unset.</summary>
+    public string? LoadClientId()
+    {
+        try
+        {
+            var clientId = File.ReadAllText(ClientIdPath).Trim();
+            return string.IsNullOrWhiteSpace(clientId) ? null : clientId;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    public void SaveClientId(string clientId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
+        File.WriteAllText(ClientIdPath, clientId.Trim());
+    }
+
+    /// <summary>
+    /// Builds the runtime graph. Returns null when no client ID is configured —
+    /// the UI must show setup guidance instead of a half-wired runtime.
+    /// </summary>
+    public AppRuntime? Build()
+    {
+        var clientId = LoadClientId();
+        if (string.IsNullOrWhiteSpace(clientId))
+        {
+            return null;
+        }
+
+        var oauthOptions = new TwitchOAuthOptions(clientId);
+        var apiOptions = new TwitchApiOptions(clientId);
+        var oauthClient = new TwitchOAuthClient(new HttpClient(oAuthHandler()), oauthOptions);
+        var apiClient = new TwitchApiClient(new HttpClient(apiHandler()), apiOptions);
+        var tokenStore = new DpapiTokenStore(_dataDirectory);
+        var refreshCoordinator = new TwitchTokenRefreshCoordinator(oauthClient, tokenStore);
+        var session = new TwitchSession(
+            oauthClient, tokenStore, refreshCoordinator, oauthOptions.RequiredScopes);
+
+        var coordinator = new CategoryUpdateCoordinator(
+            apiClient,
+            apiClient,
+            (_, _) => refreshCoordinator.RefreshStoredAsync().ContinueWith(
+                task => task.Result?.AccessToken, CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default),
+            TimeProvider.System);
+
+        var twitchAdapter = new TwitchObservationAdapter(
+            apiClient,
+            () => session.AccessToken ?? string.Empty,
+            () => session.BroadcasterId ?? string.Empty);
+
+        return new AppRuntime(session, twitchAdapter, coordinator, apiClient);
+    }
+
+    private static HttpMessageHandler oAuthHandler() => new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10)
+    };
+
+    private static HttpMessageHandler apiHandler() => new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10)
+    };
+}
+
+/// <summary>The wired runtime graph handed to the UI.</summary>
+public sealed record AppRuntime(
+    TwitchSession Session,
+    TwitchObservationAdapter TwitchAdapter,
+    CategoryUpdateCoordinator Coordinator,
+    ITwitchApiReader ApiReader);

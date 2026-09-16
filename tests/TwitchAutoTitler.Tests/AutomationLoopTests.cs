@@ -1,0 +1,245 @@
+using TwitchAutoTitler.Core;
+using Xunit;
+
+namespace TwitchAutoTitler.Tests;
+
+public sealed class AutomationLoopTests
+{
+    private static readonly DateTimeOffset Start = new(2026, 9, 16, 9, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task TickWithoutRulesDoesNothing()
+    {
+        var (loop, writer, _) = CreateLoop(withRules: false);
+
+        await loop.TickOnceAsync();
+
+        Assert.Equal(0, writer.WriteCount);
+    }
+
+    [Fact]
+    public async Task TickWithoutSessionDoesNothing()
+    {
+        var (loop, writer, _) = CreateLoop(withRules: true, connectedSession: false);
+
+        await loop.TickOnceAsync();
+
+        Assert.Equal(0, writer.WriteCount);
+    }
+
+    [Fact]
+    public async Task TickWithRulesAndSessionRunsAndAdvancesState()
+    {
+        var (loop, writer, twitch) = CreateLoop(withRules: true, connectedSession: true);
+        var ticks = new List<RuntimeTickResult>();
+        loop.TickCompleted += (result, _) => ticks.Add(result);
+
+        await loop.TickOnceAsync();
+
+        var tick = Assert.Single(ticks);
+        Assert.Equal(DecisionKind.Pending, tick.Evaluation.Decision.Kind);
+        Assert.Equal(0, writer.WriteCount);
+        Assert.NotNull(tick.State.Pending);
+    }
+
+    [Fact]
+    public async Task InvalidRulesFileSurfacesRulesError()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var rulesPath = Path.Combine(directory, "rules.json");
+            await File.WriteAllTextAsync(rulesPath, "{ not valid json");
+            var (loop, _, _) = CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            var errors = new List<string>();
+            loop.RulesError += errors.Add;
+
+            await loop.TickOnceAsync();
+
+            var error = Assert.Single(errors);
+            Assert.Contains("Rules could not be loaded", error);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LoopSurvivesUnexpectedTickFailure()
+    {
+        var (loop, writer, _) = CreateLoop(withRules: true, connectedSession: true, throwOnTick: true);
+        var ticks = new List<RuntimeTickResult>();
+        loop.TickCompleted += (result, _) => ticks.Add(result);
+
+        // First tick: pending stability delay, no write attempted.
+        await loop.TickOnceAsync();
+        Assert.Equal(DecisionKind.Pending, ticks[0].Evaluation.Decision.Kind);
+
+        // Advance past the stability delay: the write throws, the runtime catches
+        // it, and the loop surfaces a blocked decision instead of crashing.
+        ((SettableTime)loopTime!).SetUtcNow(Start.AddSeconds(15));
+        await loop.TickOnceAsync();
+
+        Assert.Equal(2, ticks.Count);
+        var tick = ticks[1];
+        Assert.Equal(DecisionKind.Blocked, tick.Evaluation.Decision.Kind);
+        Assert.Contains("unexpectedly", tick.Evaluation.Decision.Explanation);
+        Assert.Equal(1, writer.WriteCount);
+    }
+
+    private static (AutomationLoop Loop, FakeWriter Writer, FakeTwitchSource Twitch) CreateLoop(
+        bool withRules,
+        bool connectedSession = false,
+        bool throwOnTick = false,
+        string? rulesPathOverride = null)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var rulesPath = rulesPathOverride ?? Path.Combine(directory, "rules.json");
+        if (withRules)
+        {
+            var rules = new AutomationRules
+            {
+                Mappings = new[] { new GameMapping("game-a.exe", "Game A", "1", "Category 1") }
+            };
+            new RuleConfigurationStore().SaveAsync(rulesPath, rules).GetAwaiter().GetResult();
+        }
+
+        var twitch = new FakeTwitchSource();
+        var writer = new FakeWriter { ThrowOnWrite = throwOnTick };
+        var session = new FakeSession(connectedSession);
+        loopTime = new SettableTime(Start);
+        var runtime = new AutomationRuntime(
+            new FakeProcessSource(),
+            new FakeObsSource(),
+            twitch,
+            new CategoryUpdateCoordinator(twitch, writer, RefreshNever),
+            loopTime);
+        var loop = new AutomationLoop(
+            runtime, session, new RuleConfigurationStore(), rulesPath, TimeSpan.FromSeconds(2), loopTime);
+        return (loop, writer, twitch);
+    }
+
+    private static Task<string?> RefreshNever(string _, CancellationToken __) =>
+        Task.FromResult<string?>(null);
+
+    private static SettableTime? loopTime;
+
+    private sealed class SettableTime(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+
+        public void SetUtcNow(DateTimeOffset value) => _now = value;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+    }
+
+    private sealed class FakeSession : TwitchSession
+    {
+        public FakeSession(bool connected = false) : base(
+            new FakeOAuth(), new FakeStore(), new TwitchTokenRefreshCoordinator(new FakeOAuth(), new FakeStore()),
+            new[] { "channel:manage:broadcast" })
+        {
+            if (connected)
+            {
+                SetConnected("token", "42");
+            }
+        }
+
+        public void SetConnected(string token, string broadcasterId)
+        {
+            AccessToken = token;
+            BroadcasterId = broadcasterId;
+        }
+    }
+
+    private sealed class FakeOAuth : ITwitchOAuthClient
+    {
+        public Task<TwitchDeviceCode> RequestDeviceCodeAsync(
+            IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<TwitchTokenSet> ExchangeDeviceCodeAsync(string deviceCode, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<TwitchTokenSet> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<TwitchTokenValidation> ValidateAsync(string accessToken, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class FakeStore : ITwitchTokenStore
+    {
+        public Task<TwitchTokenSet?> LoadAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<TwitchTokenSet?>(null);
+
+        public Task SaveAsync(TwitchTokenSet tokenSet, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task DeleteAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class FakeProcessSource : IProcessObservationProvider
+    {
+        private readonly ProcessInstanceKey _instance = new("game-a.exe", 10, Start.AddSeconds(-1));
+
+        public ValueTask<IReadOnlyList<ProcessObservation>> ObserveAsync(
+            DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IReadOnlyList<ProcessObservation>>(
+                new[] { new ProcessObservation(_instance, observedAtUtc, true, true) });
+    }
+
+    private sealed class FakeObsSource : IObsObservationProvider
+    {
+        public ValueTask<ObsObservation> ObserveAsync(
+            DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(new ObsObservation(
+                observedAtUtc, true, true, false, "Program", null,
+                new[] { new ObsSceneObservation("Program", true, false, Array.Empty<ObsSourceObservation>()) }));
+    }
+
+    private sealed class FakeTwitchSource : ITwitchObservationProvider, ITwitchApiReader
+    {
+        public ValueTask<TwitchObservation> ObserveAsync(
+            DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(new TwitchObservation(
+                observedAtUtc, true, true, true, "old", "Old Category"));
+
+        public Task<TwitchChannel?> GetChannelAsync(
+            string accessToken, string broadcasterId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TwitchChannel?>(new TwitchChannel(
+                broadcasterId, "streamer", "Streamer", "old", "Old Category", "T", "en", 0, null));
+
+        public Task<TwitchLiveStream?> GetLiveStreamAsync(
+            string accessToken, string broadcasterId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TwitchLiveStream?>(new TwitchLiveStream(
+                "s", broadcasterId, "old", "Old", "live", "T", 1, Start, "en"));
+
+        public Task<IReadOnlyList<TwitchCategory>> SearchCategoriesAsync(
+            string accessToken, string query, int first = 20, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TwitchCategory>>(Array.Empty<TwitchCategory>());
+    }
+
+    private sealed class FakeWriter : ITwitchCategoryWriter
+    {
+        public int WriteCount { get; private set; }
+
+        public bool ThrowOnWrite { get; init; }
+
+        public Task UpdateCategoryAsync(
+            string accessToken, string broadcasterId, string categoryId,
+            CancellationToken cancellationToken = default)
+        {
+            WriteCount++;
+            if (ThrowOnWrite)
+            {
+                throw new InvalidOperationException("simulated coordinator failure");
+            }
+
+            return Task.CompletedTask;
+        }
+    }
+}
