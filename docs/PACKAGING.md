@@ -29,8 +29,10 @@ signing and public distribution are a distinct release gate (PLAN.md M4).
    `ws://127.0.0.1:4455` endpoint, and enter the OBS password if authentication
    is enabled. The password is stored with Windows current-user DPAPI. TwitchAutoTitler
    connects read-only each automation tick; it never changes OBS state.
-4. **Rules tab**: map executable identities (for example `eldenring.exe`) to
-   Twitch categories. Configuration lives under
+4. **Games & rules tab**: enter an executable identity (for example
+   `eldenring.exe`), search Twitch categories after sign-in, select a result,
+   and save the mapping. Advanced scene and blacklist rules remain available
+   through `Open rules.json`. Configuration lives under
    `%LocalAppData%\TwitchAutoTitler\rules.json`; every save keeps a
    `rules.json.bak` backup that the app restores automatically if the primary
    file is corrupted.

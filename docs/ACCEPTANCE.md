@@ -251,6 +251,6 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
   app created no credential files. No live account or OBS session was used.
 - The packaged first-run UI was also inspected without credentials or saved
   changes: Status, Games & rules, and Connections rendered with the expected
-  setup guidance, explicit automation gate, Client ID control, DPAPI-backed OBS
-  password control, and process-provider status. Full live M3 interaction and
-  the 60-minute resource run remain pending.
+  setup guidance, explicit automation gate, native mapping editor, Client ID
+  control, DPAPI-backed OBS password control, and process-provider status. Full
+  live M3 interaction and the 60-minute resource run remain pending.

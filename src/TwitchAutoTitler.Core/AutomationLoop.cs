@@ -248,9 +248,10 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
-    private async Task<AutomationRules> UpdateRulesAsync(
+    /// <summary>Applies and persists a validated rules edit under the tick gate.</summary>
+    public async Task<AutomationRules> UpdateRulesAsync(
         Func<AutomationRules, AutomationRules> update,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(update);
         ObjectDisposedException.ThrowIf(_disposed, this);

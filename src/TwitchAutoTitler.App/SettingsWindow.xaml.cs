@@ -17,6 +17,9 @@ public partial class SettingsWindow : System.Windows.Window
     private readonly Action<AppRuntime>? _runtimeChanged;
     private AppRuntime? _runtime;
     private readonly Queue<string> _activity = new();
+    private AutomationRules? _editorRules;
+    private string? _selectedMappingIdentity;
+    private CancellationTokenSource? _categorySearchCancellation;
 
     public SettingsWindow(
         CompositionRoot composition,
@@ -82,28 +85,60 @@ public partial class SettingsWindow : System.Windows.Window
 
         if (Equals(tabControl.SelectedItem, RulesTabItem))
         {
-            _ = LoadRulesSummaryAsync();
+            _ = LoadRulesEditorAsync();
         }
     }
 
-    private async Task LoadRulesSummaryAsync()
+    private async Task LoadRulesEditorAsync()
     {
         try
         {
-            var rules = await new RuleConfigurationStore().LoadAsync(_composition.RulesPath);
-            var mappings = rules.Mappings.Count;
-            var scenes = rules.SceneRules.Count;
-            var blacklist = rules.BlacklistedExecutableIdentities.Count;
-            RulesSummaryText.Text =
-                $"Mappings: {mappings}. Scene rules: {scenes}. Blacklisted: {blacklist}. " +
-                $"Stability delay: {rules.StabilityDelay.TotalSeconds:0}s. Cooldown: {rules.Cooldown.TotalSeconds:0}s. " +
-                $"Paused: {(rules.Paused ? "yes" : "no")}. " +
-                $"Automation writes: {(rules.AutomationEnabled ? "enabled" : "disabled (preview mode)")}.";
+            var rules = await LoadEditorRulesAsync();
+            _editorRules = rules;
+            MappingsListBox.ItemsSource = null;
+            MappingsListBox.ItemsSource = rules.Mappings?.ToArray() ?? Array.Empty<GameMapping>();
+            RulesSummaryText.Text = FormatRulesSummary(rules);
+            RemoveMappingButton.IsEnabled = MappingsListBox.SelectedItem is GameMapping;
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException)
         {
             RulesSummaryText.Text = $"Rules could not be loaded: {exception.Message}";
+            _editorRules = null;
+            MappingsListBox.ItemsSource = null;
         }
+    }
+
+    private async Task<AutomationRules> LoadEditorRulesAsync()
+    {
+        if (_runtime is not null)
+        {
+            var loop = _runtime.GetOrCreateLoop();
+            if (loop.CurrentRules is null)
+            {
+                await loop.ReloadRulesAsync();
+            }
+
+            if (loop.CurrentRules is not null)
+            {
+                return loop.CurrentRules;
+            }
+        }
+
+        return File.Exists(_composition.RulesPath)
+            ? await new RuleConfigurationStore().LoadAsync(_composition.RulesPath)
+            : new AutomationRules();
+    }
+
+    private static string FormatRulesSummary(AutomationRules rules)
+    {
+        var mappings = rules.Mappings?.Count ?? 0;
+        var scenes = rules.SceneRules?.Count ?? 0;
+        var blacklist = rules.BlacklistedExecutableIdentities?.Count ?? 0;
+        return
+            $"Mappings: {mappings}. Scene rules: {scenes}. Blacklisted: {blacklist}. " +
+            $"Stability delay: {rules.StabilityDelay.TotalSeconds:0}s. Cooldown: {rules.Cooldown.TotalSeconds:0}s. " +
+            $"Paused: {(rules.Paused ? "yes" : "no")}. " +
+            $"Automation writes: {(rules.AutomationEnabled ? "enabled" : "disabled (preview mode)")}.";
     }
 
     private async void OpenRulesFile_Click(object sender, RoutedEventArgs e)
@@ -121,11 +156,182 @@ public partial class SettingsWindow : System.Windows.Window
                 {
                     UseShellExecute = true
                 });
+            await LoadRulesEditorAsync();
         }
         catch (Exception exception)
         {
             PushActivity($"Opening rules.json failed: {exception.Message}");
         }
+    }
+
+    private async void SearchCategories_Click(object sender, RoutedEventArgs e)
+    {
+        var runtime = _runtime;
+        if (runtime?.Session.AccessToken is not { } accessToken)
+        {
+            PushActivity("Sign in with Twitch before searching categories.");
+            return;
+        }
+
+        var query = CategorySearchTextBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            PushActivity("Enter a category search term first.");
+            return;
+        }
+
+        _categorySearchCancellation?.Cancel();
+        var cancellation = new CancellationTokenSource();
+        _categorySearchCancellation = cancellation;
+        try
+        {
+            SearchCategoriesButton.IsEnabled = false;
+            var categories = await runtime.ApiReader.SearchCategoriesAsync(
+                accessToken, query, first: 20, cancellation.Token);
+            CategoryResultsListBox.ItemsSource = categories;
+            PushActivity(categories.Count == 0
+                ? "No Twitch categories matched that search."
+                : $"Found {categories.Count} Twitch category matches; select one to confirm it.");
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Category search failed: {exception.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_categorySearchCancellation, cancellation))
+            {
+                _categorySearchCancellation = null;
+                cancellation.Dispose();
+                SearchCategoriesButton.IsEnabled = _runtime is not null;
+            }
+        }
+    }
+
+    private void CategoryResult_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (CategoryResultsListBox.SelectedItem is not TwitchCategory category)
+        {
+            return;
+        }
+
+        CategoryIdTextBox.Text = category.Id;
+        CategoryNameTextBox.Text = category.Name;
+    }
+
+    private void Mapping_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (MappingsListBox.SelectedItem is not GameMapping mapping)
+        {
+            RemoveMappingButton.IsEnabled = false;
+            return;
+        }
+
+        _selectedMappingIdentity = mapping.ExecutableIdentity;
+        ExecutableIdentityTextBox.Text = mapping.ExecutableIdentity;
+        MappingDisplayNameTextBox.Text = mapping.DisplayName;
+        CategoryIdTextBox.Text = mapping.CategoryId ?? string.Empty;
+        CategoryNameTextBox.Text = mapping.CategoryName ?? string.Empty;
+        CategorySearchTextBox.Text = mapping.CategoryName ?? string.Empty;
+        RemoveMappingButton.IsEnabled = true;
+    }
+
+    private async void SaveMapping_Click(object sender, RoutedEventArgs e)
+    {
+        var identity = ExecutableIdentityTextBox.Text.Trim();
+        var displayName = MappingDisplayNameTextBox.Text.Trim();
+        var categoryId = CategoryIdTextBox.Text.Trim();
+        var categoryName = CategoryNameTextBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(identity) || string.IsNullOrWhiteSpace(displayName) ||
+            string.IsNullOrWhiteSpace(categoryId) || string.IsNullOrWhiteSpace(categoryName))
+        {
+            PushActivity("Executable identity, display name, category ID and category name are required.");
+            return;
+        }
+
+        var mapping = new GameMapping(identity, displayName, categoryId, categoryName);
+        try
+        {
+            var selectedIdentity = _selectedMappingIdentity;
+            await PersistRulesEditAsync(rules => UpsertMapping(rules, mapping, selectedIdentity));
+            await LoadRulesEditorAsync();
+            ClearMappingEditor();
+            PushActivity($"Saved the mapping for {displayName}.");
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Saving the mapping failed: {exception.Message}");
+        }
+    }
+
+    private async void RemoveMapping_Click(object sender, RoutedEventArgs e)
+    {
+        if (MappingsListBox.SelectedItem is not GameMapping mapping)
+        {
+            return;
+        }
+
+        try
+        {
+            await PersistRulesEditAsync(rules => rules with
+            {
+                Mappings = (rules.Mappings ?? Array.Empty<GameMapping>())
+                    .Where(candidate => !string.Equals(
+                        candidate.ExecutableIdentity, mapping.ExecutableIdentity,
+                        StringComparison.OrdinalIgnoreCase))
+                    .ToArray()
+            });
+            await LoadRulesEditorAsync();
+            ClearMappingEditor();
+            PushActivity($"Removed the mapping for {mapping.DisplayName}.");
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Removing the mapping failed: {exception.Message}");
+        }
+    }
+
+    private async Task PersistRulesEditAsync(Func<AutomationRules, AutomationRules> update)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        if (_runtime is not null)
+        {
+            await _runtime.GetOrCreateLoop().UpdateRulesAsync(update);
+            return;
+        }
+
+        var current = _editorRules ?? await LoadEditorRulesAsync();
+        await new RuleConfigurationStore().SaveAsync(_composition.RulesPath, update(current));
+    }
+
+    private static AutomationRules UpsertMapping(
+        AutomationRules rules,
+        GameMapping mapping,
+        string? selectedIdentity)
+    {
+        var mappings = (rules.Mappings ?? Array.Empty<GameMapping>())
+            .Where(candidate =>
+                !string.Equals(candidate.ExecutableIdentity, selectedIdentity, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(candidate.ExecutableIdentity, mapping.ExecutableIdentity, StringComparison.OrdinalIgnoreCase))
+            .Append(mapping)
+            .ToArray();
+        return rules with { Mappings = mappings };
+    }
+
+    private void ClearMappingEditor()
+    {
+        _selectedMappingIdentity = null;
+        ExecutableIdentityTextBox.Clear();
+        MappingDisplayNameTextBox.Clear();
+        CategorySearchTextBox.Clear();
+        CategoryIdTextBox.Clear();
+        CategoryNameTextBox.Clear();
+        CategoryResultsListBox.SelectedItem = null;
+        MappingsListBox.SelectedItem = null;
+        RemoveMappingButton.IsEnabled = false;
     }
 
     private void SaveClientId_Click(object sender, RoutedEventArgs e)
@@ -291,7 +497,7 @@ public partial class SettingsWindow : System.Windows.Window
 
         await _runtime.ReloadRulesAsync();
         PushActivity("Rules reloaded from disk.");
-        await LoadRulesSummaryAsync();
+        await LoadRulesEditorAsync();
     }
     private void PushActivity(string message)
     {
@@ -312,6 +518,7 @@ public partial class SettingsWindow : System.Windows.Window
         ClientIdTextBox.IsEnabled = !hasRuntime;
         SaveClientIdButton.IsEnabled = !hasRuntime;
         AutomationToggleButton.IsEnabled = hasRuntime;
+        SearchCategoriesButton.IsEnabled = hasRuntime;
         if (hasRuntime)
         {
             var rules = runtime!.GetOrCreateLoop().CurrentRules;
@@ -332,5 +539,12 @@ public partial class SettingsWindow : System.Windows.Window
         ObsPasswordStatusText.Text = string.IsNullOrWhiteSpace(_composition.LoadObsPassword())
             ? "No OBS password is stored."
             : "An OBS password is stored using Windows current-user protection; it is not displayed here.";
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _categorySearchCancellation?.Cancel();
+        _categorySearchCancellation?.Dispose();
+        base.OnClosed(e);
     }
 }

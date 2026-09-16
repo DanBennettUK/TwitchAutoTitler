@@ -87,6 +87,8 @@ The Astra medium-reasoning review identified and the current working tree addres
   arm changes; a rules reload/configuration repair is required before retry.
 - Marshal tray updates through the captured WPF dispatcher, recover rules with
   automation disabled, and add regression coverage for these paths.
+- Add a native Games & rules mapping editor with explicit category search
+  selection, mapping save/remove, and JSON fallback for advanced rules.
 
 Earlier session commits remain in the repository history; the review changes
 above are committed on `codex/windows-companion`; no remote is configured.

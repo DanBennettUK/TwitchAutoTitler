@@ -64,12 +64,79 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="4,16,4,4">
                     <StackPanel>
                         <TextBlock TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
-                                   Text="Rules are stored as rules.json in the app data folder. Edit the file, then reload. Pins are never restored from storage." />
+                                   Text="Map an executable to a confirmed Twitch category. Search requires Twitch sign-in; JSON remains available for advanced scene and blacklist rules." />
                         <TextBlock x:Name="RulesPathText" Margin="0,10,0,0" TextWrapping="Wrap"
                                    Foreground="{StaticResource MutedBrush}" FontFamily="Consolas" FontSize="12" />
                         <TextBlock x:Name="RulesSummaryText" Margin="0,12,0,0" TextWrapping="Wrap"
                                    Foreground="{StaticResource MutedBrush}"
                                    Text="Rules have not been loaded yet." />
+                        <Border Margin="0,16,0,0" Padding="12" Background="{StaticResource PanelBrush}" CornerRadius="6">
+                            <StackPanel>
+                                <TextBlock FontSize="16" FontWeight="SemiBold" Text="Category mapping" />
+                                <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}"
+                                           Text="Use a full executable path or an explicitly confirmed .exe name. Search results are never selected automatically." />
+                                <TextBlock Margin="0,12,0,0" Foreground="{StaticResource MutedBrush}"
+                                           Text="Executable identity" />
+                                <TextBox x:Name="ExecutableIdentityTextBox" Margin="0,4,0,0" Padding="8,6"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#4B5563" />
+                                <TextBlock Margin="0,8,0,0" Foreground="{StaticResource MutedBrush}"
+                                           Text="Display name" />
+                                <TextBox x:Name="MappingDisplayNameTextBox" Margin="0,4,0,0" Padding="8,6"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#4B5563" />
+                                <StackPanel Margin="0,8,0,0" Orientation="Horizontal">
+                                    <TextBox x:Name="CategorySearchTextBox" Width="420" Padding="8,6"
+                                             Background="#111827" Foreground="{StaticResource TextBrush}"
+                                             BorderBrush="#4B5563" />
+                                    <Button x:Name="SearchCategoriesButton" Margin="8,0,0,0" Padding="14,7"
+                                            Background="#374151" Foreground="{StaticResource TextBrush}"
+                                            Click="SearchCategories_Click" Content="Search Twitch categories" />
+                                </StackPanel>
+                                <ListBox x:Name="CategoryResultsListBox" Margin="0,8,0,0" Height="110"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#374151" SelectionChanged="CategoryResult_SelectionChanged">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="2">
+                                                <TextBlock FontWeight="SemiBold" Text="{Binding Name}" />
+                                                <TextBlock Foreground="{StaticResource MutedBrush}" Text="{Binding Id}" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                                <TextBlock Margin="0,8,0,0" Foreground="{StaticResource MutedBrush}"
+                                           Text="Confirmed category ID" />
+                                <TextBox x:Name="CategoryIdTextBox" Margin="0,4,0,0" Padding="8,6"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#4B5563" />
+                                <TextBlock Margin="0,8,0,0" Foreground="{StaticResource MutedBrush}"
+                                           Text="Category name" />
+                                <TextBox x:Name="CategoryNameTextBox" Margin="0,4,0,0" Padding="8,6"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#4B5563" />
+                                <StackPanel Margin="0,10,0,0" Orientation="Horizontal">
+                                    <Button Padding="14,7" Background="{StaticResource AccentBrush}" Foreground="#111827"
+                                            Click="SaveMapping_Click" Content="Save mapping" />
+                                    <Button x:Name="RemoveMappingButton" Margin="8,0,0,0" Padding="14,7"
+                                            Background="#374151" Foreground="{StaticResource TextBrush}"
+                                            Click="RemoveMapping_Click" Content="Remove selected mapping" />
+                                </StackPanel>
+                                <ListBox x:Name="MappingsListBox" Margin="0,12,0,0" Height="120"
+                                         Background="#111827" Foreground="{StaticResource TextBrush}"
+                                         BorderBrush="#374151" SelectionChanged="Mapping_SelectionChanged">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="2">
+                                                <TextBlock FontWeight="SemiBold" Text="{Binding DisplayName}" />
+                                                <TextBlock Foreground="{StaticResource MutedBrush}" Text="{Binding ExecutableIdentity}" />
+                                                <TextBlock Foreground="{StaticResource MutedBrush}" Text="{Binding CategoryName}" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </StackPanel>
+                        </Border>
                         <Button Margin="0,16,0,0" Padding="14,7" HorizontalAlignment="Left"
                                 Background="{StaticResource AccentBrush}" Foreground="#111827"
                                 Click="OpenRulesFile_Click" Content="Open rules.json" />
