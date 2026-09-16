@@ -242,7 +242,7 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
   process, no matching OBS/TwitchAutoTitler process, and protected-process
   results reported as `error,access-denied` without aborting.
 - The self-contained `win-x64` publish completed after a runtime-specific
-  restore into a fresh output: 479 files, 206,688,325 bytes, app file version
+  restore into a fresh output: 479 files, 206,691,149 bytes, app file version
   0.1.0.0.
 - Launching the published executable succeeded. A second simultaneous launch
   exited immediately because of the single-instance mutex; the first test
@@ -254,3 +254,8 @@ This checkpoint remains code-level evidence only. The M0 live gates remain pendi
   setup guidance, explicit automation gate, native mapping editor, Client ID
   control, DPAPI-backed OBS password control, and process-provider status. Full
   live M3 interaction and the 60-minute resource run remain pending.
+- A final packaged UI readability pass replaced the default WPF selected-tab and
+  disabled-button states with explicit dark-theme templates and widened the
+  settings window to 900x720. The three packaged tabs were rechecked visually;
+  the follow-up build again had 0 warnings / 0 errors and the full suite passed
+  138/138.

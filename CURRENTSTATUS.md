@@ -50,7 +50,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
 - SDK: 10.0.401, vendored under `.tools/dotnet/`.
 - **Current state: build succeeds with 0 warnings / 0 errors; 138/138 tests pass.**
 - Self-contained publish verified from a fresh win-x64 output: 479 files,
-  206,688,325 bytes, `TwitchAutoTitler.App.exe` file version 0.1.0.0. Live
+  206,691,149 bytes, `TwitchAutoTitler.App.exe` file version 0.1.0.0. Live
   Twitch/OBS behavior is not implied by a successful package build.
 
 ## 3. Milestone status (per PLAN §8)
@@ -139,7 +139,9 @@ above are committed on `codex/windows-companion`; no remote is configured.
   Client ID, OBS password and automation controls), `SignInDialog` (non-blocking
   device-code display while the session polls). `ShutdownMode="OnExplicitShutdown"`
   — closing the window keeps the tray running. A per-user mutex prevents competing
-  writers. No `MainWindow` anymore.
+  writers. The packaged settings window uses explicit dark-theme control templates
+  so headings, selected tabs, disabled actions and form fields remain readable at
+  the default size. No `MainWindow` anymore.
 
 ## 6. Test inventory (138 total)
 

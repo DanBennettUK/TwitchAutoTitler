@@ -2,12 +2,14 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="TwitchAutoTitler — Settings"
-        Width="780"
-        Height="600"
-        MinWidth="640"
-        MinHeight="480"
+        Width="900"
+        Height="720"
+        MinWidth="760"
+        MinHeight="560"
         Background="{StaticResource PageBrush}"
         Foreground="{StaticResource TextBrush}"
+        FontFamily="Segoe UI"
+        FontSize="14"
         WindowStartupLocation="CenterScreen">
     <Grid Margin="24">
         <Grid.RowDefinitions>
