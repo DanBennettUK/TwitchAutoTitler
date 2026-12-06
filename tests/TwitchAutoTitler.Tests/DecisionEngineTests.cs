@@ -15,6 +15,41 @@ public sealed class DecisionEngineTests
 
         Assert.Equal(DecisionKind.Blocked, result.Decision.Kind);
         Assert.Equal(DecisionReason.AutomationDisabled, result.Decision.Reason);
+        Assert.Equal("1", result.Decision.CategoryId);
+        Assert.Single(result.Candidates);
+        Assert.Null(result.NextState.Pending);
+    }
+
+    [Fact]
+    public void SteamExecutablesForOneGameProduceOneCandidate()
+    {
+        var mapping = Mapping("launcher.exe", "PUBG: BATTLEGROUNDS", "578080") with
+        {
+            SteamAppId = "578080",
+            AdditionalExecutableIdentities = ["TslGame.exe"]
+        };
+        var result = Evaluate(Rules(mapping), DecisionState.Empty, Start,
+            Process("launcher.exe", 10, Start, false),
+            Process("TslGame.exe", 11, Start, true));
+
+        Assert.Single(result.Candidates);
+        Assert.Equal("TslGame.exe", result.Candidates[0].ExecutableIdentity);
+        Assert.Equal("578080", result.Decision.CategoryId);
+    }
+
+    [Fact]
+    public void RuleValidationRejectsAliasesUsedByAnotherGame()
+    {
+        var first = Mapping("launcher.exe", "PUBG: BATTLEGROUNDS", "578080") with
+        {
+            SteamAppId = "578080",
+            AdditionalExecutableIdentities = ["TslGame.exe"]
+        };
+        var second = Mapping("TslGame.exe", "Other", "2");
+
+        var errors = RuleValidation.Validate(Rules(first, second));
+
+        Assert.Contains(errors, error => error.Contains("Duplicate mapping identity: TslGame.exe", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -44,6 +79,81 @@ public sealed class DecisionEngineTests
         Assert.Equal(DecisionKind.Pending, second.Decision.Kind);
         Assert.Equal(DecisionKind.RecommendChange, ready.Decision.Kind);
         Assert.Equal(Start.AddSeconds(15), ready.Decision.ReadyAtUtc);
+    }
+
+    [Fact]
+    public void AlreadyCurrentWinnerClearsPreviousCandidatesStabilityTimer()
+    {
+        var rules = Rules(Mapping("game-a", "A", "1"), Mapping("game-b", "B", "2"));
+        var first = EvaluateWithCategory(rules, DecisionState.Empty, Start,
+            "1", Process("game-a", 10, Start, false), Process("game-b", 11, Start, true));
+        var currentA = EvaluateWithCategory(rules, first.NextState, Start.AddSeconds(1),
+            "1", Process("game-a", 10, Start.AddSeconds(1), true), Process("game-b", 11, Start.AddSeconds(1), false));
+        var returnedB = EvaluateWithCategory(rules, currentA.NextState, Start.AddSeconds(2),
+            "1", Process("game-a", 10, Start.AddSeconds(2), false), Process("game-b", 11, Start.AddSeconds(2), true));
+
+        Assert.Equal(DecisionKind.Pending, first.Decision.Kind);
+        Assert.Equal(DecisionReason.AlreadyCurrent, currentA.Decision.Reason);
+        Assert.Null(currentA.NextState.Pending);
+        Assert.Equal(DecisionKind.Pending, returnedB.Decision.Kind);
+        Assert.Equal(Start.AddSeconds(17), returnedB.Decision.ReadyAtUtc);
+    }
+
+    [Fact]
+    public void ResumeWaitsForFreshTrustedCategoryBeforeClearingManualHold()
+    {
+        var rules = Rules(Mapping("game-a", "A", "1"));
+        var state = DecisionState.Empty with
+        {
+            LastObservedCategoryId = "old",
+            ManualHold = true,
+            ResumePending = true
+        };
+        var now = Start;
+        var processes = new[] { Process("game-a", 10, now, true) };
+        var obs = new ObsObservation(now, true, true, false, "Program", null,
+            new[] { new ObsSceneObservation("Program", true, false, Array.Empty<ObsSourceObservation>()) });
+        var unavailable = new ProviderSnapshot(now, processes, obs,
+            new TwitchObservation(now, false, false, false, null, null));
+        var stillHeld = DecisionEngine.Evaluate(rules, state, unavailable, now);
+
+        Assert.True(stillHeld.NextState.ManualHold);
+        Assert.True(stillHeld.NextState.ResumePending);
+        Assert.Equal("old", stillHeld.NextState.LastObservedCategoryId);
+
+        var available = unavailable with
+        {
+            Twitch = new TwitchObservation(now.AddSeconds(1), true, true, true, "external", "External")
+        };
+        var resumed = DecisionEngine.Evaluate(rules, stillHeld.NextState, available, now.AddSeconds(1));
+
+        Assert.False(resumed.NextState.ManualHold);
+        Assert.False(resumed.NextState.ResumePending);
+        Assert.Equal("external", resumed.NextState.LastObservedCategoryId);
+        Assert.Equal(DecisionKind.Pending, resumed.Decision.Kind);
+    }
+
+    [Fact]
+    public void TemporaryProviderOutagePreservesBaselineForExternalEditDetection()
+    {
+        var rules = Rules(Mapping("game-a", "A", "1"));
+        var state = DecisionState.Empty with { LastObservedCategoryId = "old" };
+        var processes = new[] { Process("game-a", 10, Start, true) };
+        var obs = new ObsObservation(Start, true, true, false, "Program", null,
+            new[] { new ObsSceneObservation("Program", true, false, Array.Empty<ObsSourceObservation>()) });
+        var outage = new ProviderSnapshot(Start, processes, obs,
+            new TwitchObservation(Start, false, false, false, null, null));
+        var disconnected = DecisionEngine.Evaluate(rules, state, outage, Start);
+        var recovered = outage with
+        {
+            Twitch = new TwitchObservation(Start.AddSeconds(1), true, true, true, "external", "External")
+        };
+
+        var result = DecisionEngine.Evaluate(rules, disconnected.NextState, recovered, Start.AddSeconds(1));
+
+        Assert.Equal("old", disconnected.NextState.LastObservedCategoryId);
+        Assert.True(result.NextState.ManualHold);
+        Assert.Equal(DecisionReason.ManualHold, result.Decision.Reason);
     }
 
     [Fact]
@@ -382,5 +492,19 @@ public sealed class DecisionEngineTests
         var twitch = new TwitchObservation(snapshotObservedAt, true, true, true, "old", "Old");
         return DecisionEngine.Evaluate(rules, state,
             new ProviderSnapshot(snapshotObservedAt, processes, obs, twitch), now);
+    }
+
+    private static DecisionEvaluation EvaluateWithCategory(
+        AutomationRules rules,
+        DecisionState state,
+        DateTimeOffset now,
+        string currentCategoryId,
+        params ProcessObservation[] processes)
+    {
+        var obs = new ObsObservation(now, true, true, false, "Program", null,
+            new[] { new ObsSceneObservation("Program", true, false, Array.Empty<ObsSourceObservation>()) });
+        var twitch = new TwitchObservation(now, true, true, true, currentCategoryId, currentCategoryId);
+        return DecisionEngine.Evaluate(rules, state,
+            new ProviderSnapshot(now, processes, obs, twitch), now);
     }
 }

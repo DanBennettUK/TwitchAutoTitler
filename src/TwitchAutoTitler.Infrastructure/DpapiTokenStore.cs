@@ -5,18 +5,8 @@ using System.Text.Json;
 
 namespace TwitchAutoTitler.Infrastructure;
 
-/// <summary>
-/// DPAPI-protected token storage for the current Windows user. The file on disk
-/// contains only ciphertext; the plaintext token set never touches the disk and
-/// is excluded from any export. Replacement is atomic with a recoverable backup.
-/// </summary>
 public sealed class DpapiTokenStore : ITwitchTokenStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.General)
-    {
-        WriteIndented = false
-    };
-
     private readonly string _filePath;
     private readonly byte[] _entropy;
 
@@ -28,31 +18,41 @@ public sealed class DpapiTokenStore : ITwitchTokenStore
         }
 
         _filePath = Path.Combine(Path.GetFullPath(directory), "twitch.tokens.bin");
-        // Per-user, per-store entropy supplements DPAPI's user scope.
         _entropy = additionalEntropy ?? Encoding.UTF8.GetBytes("TwitchAutoTitler/v1/tokens");
     }
 
     public async Task<TwitchTokenSet?> LoadAsync(CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(_filePath))
+        return await TryLoadFileAsync(_filePath, cancellationToken)
+            ?? await TryLoadFileAsync($"{_filePath}.bak", cancellationToken);
+    }
+
+    private async Task<TwitchTokenSet?> TryLoadFileAsync(string path, CancellationToken cancellationToken)
+    {
+        if (!File.Exists(path))
         {
             return null;
         }
 
         byte[] cipherText;
-        await using (var stream = File.OpenRead(_filePath))
+        try
         {
+            await using var stream = File.OpenRead(path);
             cipherText = await ReadAllAsync(stream, cancellationToken);
+        }
+        catch (IOException)
+        {
+            return null;
         }
 
         try
         {
             var plainText = ProtectedData.Unprotect(cipherText, _entropy, DataProtectionScope.CurrentUser);
-            return JsonSerializer.Deserialize<TwitchTokenSet>(plainText, JsonOptions);
+            var tokenSet = JsonSerializer.Deserialize(plainText, CoreJsonContext.Default.TwitchTokenSet);
+            return tokenSet is { AccessToken.Length: > 0 } ? tokenSet : null;
         }
         catch (CryptographicException)
         {
-            // Unreadable ciphertext (different user, corrupted file): treat as no token.
             return null;
         }
         catch (JsonException)
@@ -64,7 +64,7 @@ public sealed class DpapiTokenStore : ITwitchTokenStore
     public async Task SaveAsync(TwitchTokenSet tokenSet, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(tokenSet);
-        var plainText = JsonSerializer.SerializeToUtf8Bytes(tokenSet, JsonOptions);
+        var plainText = JsonSerializer.SerializeToUtf8Bytes(tokenSet, CoreJsonContext.Default.TwitchTokenSet);
         var cipherText = ProtectedData.Protect(plainText, _entropy, DataProtectionScope.CurrentUser);
 
         var fullPath = Path.GetFullPath(_filePath);
@@ -120,3 +120,4 @@ public sealed class DpapiTokenStore : ITwitchTokenStore
         return buffer.ToArray();
     }
 }
+

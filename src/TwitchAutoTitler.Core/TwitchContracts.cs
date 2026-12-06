@@ -71,6 +71,8 @@ public sealed class TwitchOAuthOptions
 
     public string? ClientId { get; }
 
+    public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(8);
+
     public Uri DeviceCodeEndpoint { get; init; } = new("https://id.twitch.tv/oauth2/device");
 
     public Uri TokenEndpoint { get; init; } = new("https://id.twitch.tv/oauth2/token");
@@ -89,6 +91,8 @@ public sealed class TwitchApiOptions
     }
 
     public string? ClientId { get; }
+
+    public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(8);
 
     public Uri BaseUri { get; init; } = new("https://api.twitch.tv/helix/");
 }
@@ -162,10 +166,8 @@ public sealed record TwitchLiveStream(
 
 public interface ITwitchOAuthClient
 {
-    /// <summary>Requests a public-client device code.</summary>
     Task<TwitchDeviceCode> RequestDeviceCodeAsync(IReadOnlyCollection<string> scopes, CancellationToken cancellationToken = default);
 
-    /// <summary>Attempts one device-code exchange; authorization_pending is returned as a typed HTTP error.</summary>
     Task<TwitchTokenSet> ExchangeDeviceCodeAsync(
         string deviceCode,
         IReadOnlyCollection<string> scopes,
@@ -187,7 +189,6 @@ public interface ITwitchApiReader
 
 public interface ITwitchCategoryWriter
 {
-    /// <summary>Explicitly changes only the broadcaster's Twitch game/category.</summary>
     Task UpdateCategoryAsync(string accessToken, string broadcasterId, string categoryId, CancellationToken cancellationToken = default);
 }
 

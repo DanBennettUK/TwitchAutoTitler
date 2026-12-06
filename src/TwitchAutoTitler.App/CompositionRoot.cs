@@ -5,11 +5,6 @@ using TwitchAutoTitler.Infrastructure;
 
 namespace TwitchAutoTitler.App;
 
-/// <summary>
-/// Composition root: builds the Twitch session, observation adapter, and update
-/// coordinator from local configuration. Constructing this class performs no
-/// network I/O; connections happen only when the user signs in or a tick runs.
-/// </summary>
 public sealed class CompositionRoot
 {
     public const string DefaultClientIdSettingName = "TwitchClientId";
@@ -32,7 +27,6 @@ public sealed class CompositionRoot
 
     public string ObsPasswordPath => Path.Combine(_dataDirectory, "obs-password.bin");
 
-    /// <summary>Reads the public client ID from local settings, or null when unset.</summary>
     public string? LoadClientId()
     {
         try
@@ -74,10 +68,6 @@ public sealed class CompositionRoot
     public void SaveObsPassword(string? password) =>
         new DpapiSecretStore(ObsPasswordPath, "TwitchAutoTitler/v1/obs-password").Save(password);
 
-    /// <summary>
-    /// Builds the runtime graph. Returns null when no client ID is configured —
-    /// the UI must show setup guidance instead of a half-wired runtime.
-    /// </summary>
     public AppRuntime? Build()
     {
         var clientId = LoadClientId();
@@ -85,6 +75,14 @@ public sealed class CompositionRoot
         {
             return null;
         }
+
+        return BuildRuntime(clientId, canAuthenticate: true);
+    }
+
+    public AppRuntime BuildPreview() => BuildRuntime(null, canAuthenticate: false);
+
+    private AppRuntime BuildRuntime(string? clientId, bool canAuthenticate)
+    {
 
         var oauthOptions = new TwitchOAuthOptions(clientId);
         var apiOptions = new TwitchApiOptions(clientId);
@@ -112,9 +110,11 @@ public sealed class CompositionRoot
         var twitchAdapter = new TwitchObservationAdapter(
             apiClient,
             () => session.AccessToken ?? string.Empty,
-            () => session.BroadcasterId ?? string.Empty);
+            () => session.BroadcasterId ?? string.Empty,
+            refreshAuthorization: cancellationToken => session.TryRefreshAsync(cancellationToken));
 
-        return new AppRuntime(session, twitchAdapter, coordinator, apiClient, RulesPath, LoadObsPassword);
+        return new AppRuntime(session, twitchAdapter, coordinator, apiClient, RulesPath, LoadObsPassword,
+            canAuthenticate);
     }
 
     private static HttpMessageHandler oAuthHandler() => new SocketsHttpHandler
@@ -128,22 +128,18 @@ public sealed class CompositionRoot
     };
 }
 
-/// <summary>The wired runtime graph handed to the UI.</summary>
 public sealed record AppRuntime(
     TwitchSession Session,
     TwitchObservationAdapter TwitchAdapter,
     CategoryUpdateCoordinator Coordinator,
     ITwitchApiReader ApiReader,
     string RulesPath,
-    Func<string?> ObsPasswordProvider)
+    Func<string?> ObsPasswordProvider,
+    bool CanAuthenticate = true)
 {
     private AutomationLoop? _loop;
     private TokenValidationScheduler? _validationScheduler;
 
-    /// <summary>
-    /// Lazily builds the automation loop on first use so the UI can construct
-    /// the runtime before the tray host starts ticking.
-    /// </summary>
     public AutomationLoop GetOrCreateLoop()
     {
         if (_loop is not null)
@@ -163,11 +159,6 @@ public sealed record AppRuntime(
         return _loop;
     }
 
-    /// <summary>
-    /// Lazily builds the hourly token-validation scheduler (PLAN.md §6: validate
-    /// at startup and hourly; on revoked authorization stop writes and show
-    /// reconnect).
-    /// </summary>
     public TokenValidationScheduler GetOrCreateValidationScheduler()
     {
         if (_validationScheduler is not null)

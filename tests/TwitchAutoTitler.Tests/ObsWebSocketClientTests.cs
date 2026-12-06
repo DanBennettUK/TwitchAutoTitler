@@ -374,7 +374,6 @@ public sealed class ObsWebSocketClientTests
         await using var client = Client(socket);
         await client.ConnectAsync();
         socket.StallReceives = true;
-        // The caller does not cancel: the client must enforce its own deadline.
         var observation = await client.ObserveAsync(Now).WaitAsync(TimeSpan.FromSeconds(15));
         Assert.False(observation.IsConnected);
         Assert.True(socket.Disposed);
@@ -446,7 +445,6 @@ public sealed class ObsWebSocketClientTests
             string? scene = data.TryGetProperty("requestData", out var args)
                 ? args.GetProperty("sceneName").GetString() : null;
             Requests.Add((request, scene));
-            // Unknown or mutating requests fail the fixture rather than being silently accepted.
             object response = request switch
             {
                 "GetVersion" => new

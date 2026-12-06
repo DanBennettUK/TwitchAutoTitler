@@ -16,8 +16,9 @@ signing and public distribution are a distinct release gate (PLAN.md M4).
 
 ## First-run setup
 
-1. Run `TwitchAutoTitler.App.exe`. A tray icon appears; the main window opens on
-   first launch.
+1. Run `TwitchAutoTitler.App.exe`. The tray icon and Settings window open. Before
+   Twitch setup, the app evaluates a local process/OBS preview; Twitch requests
+   and category writes are disabled.
 2. **Connections tab → Twitch**: create a public Twitch application at
    <https://dev.twitch.tv/console> and paste its **Client ID** (public, not a
    secret) into the Client ID field. Device-code sign-in does not require a
@@ -34,11 +35,13 @@ signing and public distribution are a distinct release gate (PLAN.md M4).
    and save the mapping. Advanced scene and blacklist rules remain available
    through `Open rules.json`. Configuration lives under
    `%LocalAppData%\TwitchAutoTitler\rules.json`; every save keeps a
-   `rules.json.bak` backup that the app restores automatically if the primary
-   file is corrupted.
+   `rules.json.bak` backup. Only a validated primary replaces a known-good
+   backup; first-run defaults also create a validated backup. Recovery keeps
+   automation disabled.
 5. **Arm writes deliberately**: new and recovered rules start in preview mode.
    Use the tray menu or Status tab to enable automation only after the mappings,
    Twitch account and OBS state are ready. Pause remains available immediately.
+   Pin and Release are session-only controls; pins are cleared when the app exits.
 
 ## Behavior notes
 

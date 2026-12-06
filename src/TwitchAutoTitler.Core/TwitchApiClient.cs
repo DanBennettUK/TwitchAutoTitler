@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 
@@ -8,12 +9,16 @@ public sealed class TwitchApiClient : ITwitchApiReader, ITwitchCategoryWriter
     private readonly HttpClient _httpClient;
     private readonly TwitchApiOptions _options;
     private readonly Uri _baseUri;
+    private readonly TimeProvider _timeProvider;
+    private readonly object _rateLimitLock = new();
+    private DateTimeOffset? _retryNotBeforeUtc;
 
-    public TwitchApiClient(HttpClient httpClient, TwitchApiOptions options)
+    public TwitchApiClient(HttpClient httpClient, TwitchApiOptions options, TimeProvider? timeProvider = null)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _baseUri = new Uri(options.BaseUri.AbsoluteUri.TrimEnd('/') + "/", UriKind.Absolute);
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<IReadOnlyList<TwitchCategory>> SearchCategoriesAsync(
@@ -91,8 +96,9 @@ public sealed class TwitchApiClient : ITwitchApiReader, ITwitchCategoryWriter
         var category = TwitchHttp.RequireValue(categoryId, "category ID");
         var uri = RelativeUri($"channels?broadcaster_id={Uri.EscapeDataString(broadcaster)}");
         using var request = CreateApiRequest(HttpMethod.Patch, uri, token);
-        request.Content = JsonContent.Create(new { game_id = category });
-        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken);
+        request.Content = JsonContent.Create(new Dictionary<string, string> { ["game_id"] = category },
+            CoreJsonContext.Default.DictionaryStringString);
+        using var response = await SendApiRequestAsync(request, cancellationToken);
     }
 
     private async Task<HttpResponseMessage> SendApiAsync(
@@ -102,7 +108,59 @@ public sealed class TwitchApiClient : ITwitchApiReader, ITwitchCategoryWriter
         CancellationToken cancellationToken)
     {
         using var request = CreateApiRequest(method, uri, accessToken);
-        return await TwitchHttp.SendAsync(_httpClient, request, cancellationToken);
+        return await SendApiRequestAsync(request, cancellationToken);
+    }
+
+    private async Task<HttpResponseMessage> SendApiRequestAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfRateLimited();
+        try
+        {
+            return await TwitchHttp.SendAsync(_httpClient, request, cancellationToken, _options.RequestTimeout);
+        }
+        catch (TwitchHttpException exception) when (exception.IsRateLimited)
+        {
+            RememberRateLimit(exception.RetryAfter);
+            throw;
+        }
+    }
+
+    private void ThrowIfRateLimited()
+    {
+        lock (_rateLimitLock)
+        {
+            var now = _timeProvider.GetUtcNow();
+            if (_retryNotBeforeUtc is not { } retryNotBefore)
+            {
+                return;
+            }
+
+            if (now >= retryNotBefore)
+            {
+                _retryNotBeforeUtc = null;
+                return;
+            }
+
+            throw new TwitchHttpException(
+                (int)HttpStatusCode.TooManyRequests, "rate_limited", retryNotBefore - now);
+        }
+    }
+
+    private void RememberRateLimit(TimeSpan? retryAfter)
+    {
+        var delay = retryAfter is { } value && value > TimeSpan.Zero
+            ? value
+            : TimeSpan.FromSeconds(30);
+        var deadline = _timeProvider.GetUtcNow() + delay;
+        lock (_rateLimitLock)
+        {
+            if (_retryNotBeforeUtc is null || deadline > _retryNotBeforeUtc)
+            {
+                _retryNotBeforeUtc = deadline;
+            }
+        }
     }
 
     private HttpRequestMessage CreateApiRequest(HttpMethod method, Uri uri, string accessToken)

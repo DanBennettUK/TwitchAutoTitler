@@ -4,14 +4,23 @@ The approved specification is [PLAN.md](PLAN.md). This file records orchestrator
 
 ## Current status
 
-- M0: partial evidence accepted. SDK 10.0.401; Windows build 26100 x64; OBS 32.2.1 installed but not running. Two-game, OBS and Twitch live checks remain pending.
-- M1: accepted as a deterministic core and synthetic preview checkpoint. No live provider writes are included.
-- M2: safe Twitch client foundation reviewed, and the category update coordinator plus DPAPI token store are now code-reviewed with fixture tests. The milestone is still not accepted: no live authentication, read, or write was performed; application wiring, live gates and real Twitch authorization remain pending.
-- M3: code-complete pending manual gate. All three screens, tray controls, setup guidance, configuration backup/recovery and self-contained packaging are implemented; the manual exercise gate (game A → B, alt-tab, OBS stop/start, disconnect/reconnect, manual Twitch edit, 60-minute resource run) and interactive UI verification remain pending on a machine with live OBS and Twitch credentials.
-- M4: not accepted. Packaging exists; fresh-machine launch, sleep/resume, expired-authorization, migration, keyboard navigation, scaling, license checks and the support matrix remain pending.
+- M0: partial. The prior read-only process probe is retained as local evidence. Two-game proof, real OBS session, Twitch sign-in and category read/write remain open.
+- M1: accepted synthetically. Candidate preview works while disarmed or disconnected and remains separate from authorization to write. Stability and resume regressions are covered by fixtures.
+- M2: implementation and fixture verification complete; milestone not live-accepted. Fresh eligibility on retry, bounded network work, retry deadlines, token validation and recovery are covered by tests. No live Twitch authentication or mutation was performed in this pass.
+- M3: implementation and build checks complete; interactive and live manual acceptance open. Mapping, pin/release, status, tray and activity controls are present. WPF interaction, the game/OBS/Twitch scenario sequence and 60-minute resource run remain unverified.
+- M4: not accepted. The fresh self-contained x64 package started in a six-second first-run smoke using an initially empty app-data directory; fresh-machine launch, sleep/resume, authorization expiry, migration, accessibility/scaling, license/support review, signing and distribution remain open.
 - Twitch developer application and user sign-in: pending.
 - Live Twitch mutation: not performed.
 - Remote repository: not configured; commits are local.
+
+## 22 September 2026 review remediation
+
+- Solution build (dotnet build TwitchAutoTitler.sln --no-restore): succeeded with 0 warnings and 0 errors.
+- Test run (dotnet test tests/TwitchAutoTitler.Tests/TwitchAutoTitler.Tests.csproj --no-build --no-restore): 174 passed, 0 failed, 0 skipped.
+- Added regression coverage for stop-command cancellation, retry eligibility and uncertain-write reconciliation, fresh live/process observations, stable decision identity, resume/manual-edit baselines, full HTTP deadlines and body limits, shared rate-limit windows across observation polling and update requests, refresh validation/cancellation, disarmed preview, and configuration backup recovery.
+- Extracted the mapping rules transformation into Core and tested priority/enabled values, preservation of unrelated mappings, and duplicate-identity rejection.
+- Fresh win-x64 self-contained publish: 479 files, 206,747,773 bytes; app executable 162,816 bytes, file version 0.1.0.0. It started and stayed running for six seconds without a Client ID, OBS password or OBS process, then produced valid disarmed rules and a backup in an initially empty app-data directory. The two generated files were removed after shutdown.
+- No live Twitch request, credential use, category mutation or OBS state change was part of these checks. The packaged WPF screens and cross-surface tray/settings behavior have not been manually exercised in this pass.
 
 ## Review scenarios
 

@@ -12,15 +12,15 @@ public sealed class StatusTextTests
     {
         var text = StatusText.ForSession("streamer", true, "Connected as streamer.");
 
-        Assert.Equal("Connected as streamer. Connected as streamer.", text);
+        Assert.Equal("Connected as streamer.", text);
     }
 
     [Fact]
     public void DisconnectedSessionStatesDisconnected()
     {
-        var text = StatusText.ForSession(null, false, "No stored Twitch authorization. Sign in to connect.");
+        var text = StatusText.ForSession(null, false, "Connect your Twitch account in Settings to get started.");
 
-        Assert.Equal("Disconnected. No stored Twitch authorization. Sign in to connect.", text);
+        Assert.Equal("Not connected to Twitch. Connect your Twitch account in Settings to get started.", text);
     }
 
     [Fact]
@@ -35,7 +35,7 @@ public sealed class StatusTextTests
 
         var text = StatusText.ForTick(tick);
 
-        Assert.Equal("Blocked (ObsNotStreaming): OBS is not streaming.", text);
+        Assert.Equal("OBS is not streaming.", text);
     }
 
     [Fact]
@@ -57,9 +57,8 @@ public sealed class StatusTextTests
 
         var text = StatusText.ForTick(tick);
 
-        Assert.Contains("RecommendChange (Foreground)", text);
-        Assert.Contains("Update: Confirmed", text);
-        Assert.Contains("confirmed by reading back", text);
+        Assert.Contains("The selected mapped game is stable.", text);
+        Assert.Contains("The category update was confirmed by reading back", text);
     }
 
     [Fact]
@@ -74,9 +73,37 @@ public sealed class StatusTextTests
         var live = StatusText.ForTwitchObservation(
             new TwitchObservation(Start, true, true, true, "2", "Category 2"));
 
-        Assert.Equal("Twitch: not connected.", notConnected);
-        Assert.Equal("Twitch: authorization is invalid — sign in again.", unauthorized);
-        Assert.Equal("Twitch: channel offline. Current category: Category 1.", offline);
-        Assert.Equal("Twitch: live. Current category: Category 2.", live);
+        Assert.Equal("Twitch isn't connected.", notConnected);
+        Assert.Equal("Sign in to Twitch again.", unauthorized);
+        Assert.Equal("Your Twitch channel is offline. Current category: Category 1.", offline);
+        Assert.Equal("Your Twitch channel is live. Current category: Category 2.", live);
+    }
+
+    [Fact]
+    public void TickStatusIncludesProviderCategoryHoldAndPinState()
+    {
+        var evaluation = new DecisionEvaluation(
+            new CategoryDecision(DecisionKind.Blocked, DecisionReason.ManualHold, Start,
+                "2", "Category 2", "game-b.exe", Start.AddSeconds(15), "Manual hold."),
+            DecisionState.Empty with { ManualHold = true },
+            Array.Empty<CandidatePreview>());
+        var tick = new RuntimeTickResult(
+            evaluation,
+            null,
+            evaluation.NextState,
+            "blocked",
+            Obs: new ObsObservation(Start, true, true, false, "Program", null, Array.Empty<ObsSceneObservation>()),
+            Twitch: new TwitchObservation(Start, true, true, true, "1", "Category 1"),
+            IsPinned: true,
+            LastUpdate: new UpdateResult(UpdateOutcome.Confirmed, "1", "1", 1, "readback confirmed"));
+
+        var text = StatusText.ForTick(tick);
+
+        Assert.Contains("Your Twitch channel is live", text);
+        Assert.Contains("OBS is connected; streaming", text);
+        Assert.Contains("Current category: Category 1. Next category: Category 2", text);
+        Assert.Contains("Category changes are paused because the Twitch category changed manually", text);
+        Assert.Contains("The pinned category lasts until OBS closes", text);
+        Assert.Contains("readback confirmed", text);
     }
 }

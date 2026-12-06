@@ -1,0 +1,15 @@
+$projectRoot = Split-Path $PSScriptRoot -Parent
+$deps = Join-Path $projectRoot '.deps'
+$msvc = Get-ChildItem "$deps/msvc/Contents/VC/Tools/MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+$sdk = Join-Path $deps 'sdk/c'
+$sdkVersion = Get-ChildItem "$sdk/Include" -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+$cmakeBin = Get-ChildItem "$deps/cmake" -Directory | Select-Object -First 1 -ExpandProperty FullName
+$env:PATH = "$msvc/bin/Hostx64/x64;$cmakeBin/bin;$deps/ninja;$deps/qt/bin;$env:PATH"
+$env:INCLUDE = "$msvc/include;$sdk/Include/$sdkVersion/ucrt;$sdk/Include/$sdkVersion/shared;$sdk/Include/$sdkVersion/um;$sdk/Include/$sdkVersion/winrt"
+$env:LIB = "$msvc/lib/x64;$sdk/um/x64;$sdk/ucrt/x64"
+$env:VCToolsInstallDir = "$msvc/"
+$env:VCINSTALLDIR = "$deps/msvc/Contents/VC/"
+$env:WindowsSdkDir = "$sdk/"
+$env:WindowsSDKVersion = "$sdkVersion/"
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+$env:DOTNET_NOLOGO = '1'

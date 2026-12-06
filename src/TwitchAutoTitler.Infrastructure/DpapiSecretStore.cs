@@ -3,7 +3,6 @@ using System.Text;
 
 namespace TwitchAutoTitler.Infrastructure;
 
-/// <summary>Small current-user DPAPI store for local connection secrets.</summary>
 public sealed class DpapiSecretStore
 {
     private readonly string _filePath;

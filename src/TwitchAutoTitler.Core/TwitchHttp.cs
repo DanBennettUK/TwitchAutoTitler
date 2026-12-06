@@ -1,45 +1,69 @@
 using System.Globalization;
-using System.Net.Http.Headers;
 using System.Text.Json;
 
 namespace TwitchAutoTitler.Core;
 
 internal static class TwitchHttp
 {
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(8);
+    private const int MaximumResponseBytes = 1024 * 1024;
+
     public static async Task<HttpResponseMessage> SendAsync(
         HttpClient httpClient,
         HttpRequestMessage request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? requestTimeout = null)
     {
+        var deadline = requestTimeout ?? DefaultRequestTimeout;
+        if (deadline <= TimeSpan.Zero)
+        {
+            throw new TwitchConfigurationException("The Twitch request timeout must be positive.");
+        }
+
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(deadline);
         HttpResponseMessage response;
         try
         {
-            response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         }
         catch (HttpRequestException exception)
         {
+            timeout.Dispose();
             throw new TwitchTransportException("The Twitch request could not be sent.", exception);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
+            timeout.Dispose();
             throw new TwitchTransportException("The Twitch request timed out.", new TimeoutException(exception.Message, exception));
+        }
+        catch
+        {
+            timeout.Dispose();
+            throw;
         }
 
         if (response.IsSuccessStatusCode)
         {
-            return response;
+            return new TimeoutBoundResponse(response, timeout);
         }
 
         try
         {
-            var errorCode = await ReadErrorCodeAsync(response, cancellationToken);
+            var errorCode = await ReadErrorCodeAsync(response, timeout.Token);
             var retryAfter = ReadRetryAfter(response);
             var statusCode = (int)response.StatusCode;
             throw new TwitchHttpException(statusCode, errorCode, retryAfter);
         }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TwitchTransportException("The Twitch error response exceeded its time limit.",
+                new TimeoutException(exception.Message, exception));
+        }
         finally
         {
             response.Dispose();
+            timeout.Dispose();
         }
     }
 
@@ -47,8 +71,9 @@ internal static class TwitchHttp
     {
         try
         {
-            await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
-            return await JsonDocument.ParseAsync(content, cancellationToken: cancellationToken);
+            var token = response is TimeoutBoundResponse bounded ? bounded.BodyToken : cancellationToken;
+            var bytes = await ReadBoundedBodyAsync(response.Content, token);
+            return JsonDocument.Parse(bytes);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -58,6 +83,14 @@ internal static class TwitchHttp
         catch (JsonException exception)
         {
             throw new TwitchProtocolException("Twitch returned invalid JSON.", exception);
+        }
+        catch (IOException exception)
+        {
+            throw new TwitchTransportException("The Twitch response body could not be read.", exception);
+        }
+        catch (HttpRequestException exception)
+        {
+            throw new TwitchTransportException("The Twitch response body could not be read.", exception);
         }
     }
 
@@ -172,8 +205,8 @@ internal static class TwitchHttp
     {
         try
         {
-            await using var content = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using var document = await JsonDocument.ParseAsync(content, cancellationToken: cancellationToken);
+            var bytes = await ReadBoundedBodyAsync(response.Content, cancellationToken);
+            using var document = JsonDocument.Parse(bytes);
             return OptionalString(document.RootElement, "error") ?? OptionalString(document.RootElement, "message");
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
@@ -185,9 +218,73 @@ internal static class TwitchHttp
         {
             throw;
         }
-        catch (Exception exception) when (exception is JsonException or IOException)
+        catch (Exception exception) when (exception is JsonException or IOException or TwitchProtocolException)
         {
             return null;
+        }
+    }
+
+    private static async Task<byte[]> ReadBoundedBodyAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        if (content.Headers.ContentLength is > MaximumResponseBytes)
+        {
+            throw new TwitchProtocolException("Twitch returned a response larger than the allowed limit.");
+        }
+
+        await using var input = await content.ReadAsStreamAsync(cancellationToken);
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        while (true)
+        {
+            var read = await input.ReadAsync(buffer, cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (output.Length + read > MaximumResponseBytes)
+            {
+                throw new TwitchProtocolException("Twitch returned a response larger than the allowed limit.");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+
+        return output.ToArray();
+    }
+
+    private sealed class TimeoutBoundResponse : HttpResponseMessage
+    {
+        private readonly HttpResponseMessage _response;
+        private readonly CancellationTokenSource _timeout;
+
+        public TimeoutBoundResponse(HttpResponseMessage response, CancellationTokenSource timeout)
+            : base(response.StatusCode)
+        {
+            _response = response;
+            _timeout = timeout;
+            Version = response.Version;
+            ReasonPhrase = response.ReasonPhrase;
+            RequestMessage = response.RequestMessage;
+            Content = response.Content;
+            foreach (var header in response.Headers)
+            {
+                Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+        }
+
+        public CancellationToken BodyToken => _timeout.Token;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _timeout.Cancel();
+                _response.Dispose();
+                _timeout.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
     }
 
@@ -196,6 +293,11 @@ internal static class TwitchHttp
         if (response.Headers.RetryAfter?.Delta is { } delta)
         {
             return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
+        }
+
+        if (response.Headers.RetryAfter?.Date is { } retryDate)
+        {
+            return retryDate <= DateTimeOffset.UtcNow ? TimeSpan.Zero : retryDate - DateTimeOffset.UtcNow;
         }
 
         if (response.Headers.TryGetValues("Ratelimit-Reset", out var resetValues) &&

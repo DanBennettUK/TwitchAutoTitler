@@ -4,11 +4,6 @@ using TwitchAutoTitler.Core;
 
 namespace TwitchAutoTitler.App;
 
-/// <summary>
-/// Owns the tray icon, settings window lifecycle, automation loop and token
-/// validation schedule. Background results are always marshalled to the UI
-/// dispatcher captured when the host is created.
-/// </summary>
 public sealed class TrayHost : IDisposable
 {
     private readonly CompositionRoot _composition;
@@ -17,6 +12,11 @@ public sealed class TrayHost : IDisposable
     private readonly System.Windows.Forms.NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ToolStripMenuItem _accountStatusItem;
+    private readonly ToolStripMenuItem _obsStatusItem;
+    private readonly ToolStripMenuItem _twitchStatusItem;
+    private readonly ToolStripMenuItem _categoryStatusItem;
+    private readonly ToolStripMenuItem _safetyStatusItem;
     private readonly ToolStripMenuItem _openItem;
     private readonly ToolStripMenuItem _enableItem;
     private readonly ToolStripMenuItem _pauseItem;
@@ -24,19 +24,27 @@ public sealed class TrayHost : IDisposable
     private AutomationLoop? _loop;
     private CancellationTokenSource? _validationCancellationTokenSource;
     private Task? _validationTask;
+    private readonly object _activitySync = new();
+    private readonly Queue<string> _recentActivity = new();
+    private string? _lastStatusMessage;
     private bool _started;
     private bool _disposed;
 
     public TrayHost(CompositionRoot composition, AppRuntime? runtime)
     {
         _composition = composition ?? throw new ArgumentNullException(nameof(composition));
-        _runtime = runtime;
+        _runtime = runtime ?? composition.BuildPreview();
         _dispatcher = System.Windows.Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
 
         _statusItem = new ToolStripMenuItem("TwitchAutoTitler — starting…") { Enabled = false };
+        _accountStatusItem = new ToolStripMenuItem("Twitch account: unknown") { Enabled = false };
+        _obsStatusItem = new ToolStripMenuItem("OBS: unknown") { Enabled = false };
+        _twitchStatusItem = new ToolStripMenuItem("Channel: unknown") { Enabled = false };
+        _categoryStatusItem = new ToolStripMenuItem("Category: unknown") { Enabled = false };
+        _safetyStatusItem = new ToolStripMenuItem("Safety state: unknown") { Enabled = false };
         _openItem = new ToolStripMenuItem("Open settings…");
         _openItem.Click += (_, _) => OpenSettings();
-        _enableItem = new ToolStripMenuItem("Enable automation") { Enabled = _runtime is not null };
+        _enableItem = new ToolStripMenuItem("Enable automation") { Enabled = _runtime?.CanAuthenticate == true };
         _enableItem.Click += async (_, _) => await ToggleAutomationAsync();
         _pauseItem = new ToolStripMenuItem("Pause automation") { Enabled = _runtime is not null };
         _pauseItem.Click += async (_, _) => await TogglePauseAsync();
@@ -45,6 +53,11 @@ public sealed class TrayHost : IDisposable
 
         _menu = new ContextMenuStrip();
         _menu.Items.Add(_statusItem);
+        _menu.Items.Add(_accountStatusItem);
+        _menu.Items.Add(_obsStatusItem);
+        _menu.Items.Add(_twitchStatusItem);
+        _menu.Items.Add(_categoryStatusItem);
+        _menu.Items.Add(_safetyStatusItem);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_openItem);
         _menu.Items.Add(_enableItem);
@@ -70,27 +83,32 @@ public sealed class TrayHost : IDisposable
         }
 
         _started = true;
-        if (_runtime is null)
+        if (_runtime?.CanAuthenticate != true)
         {
-            UpdateStatus("No Twitch Client ID configured — open settings to set one up.", warn: true);
+            UpdateStatus("Local preview is ready; configure a Twitch Client ID in Settings to sign in.", warn: false);
             OpenSettings();
-            return;
         }
 
         _ = StartRuntimeAsync();
     }
 
-    /// <summary>Called by the setup screen after the first public Client ID is saved.</summary>
-    public void AdoptRuntime(AppRuntime runtime)
+    public async void AdoptRuntime(AppRuntime runtime)
     {
         ArgumentNullException.ThrowIfNull(runtime);
-        if (_runtime is not null)
+        if (_runtime?.CanAuthenticate == true)
         {
             return;
         }
 
+        if (_loop is not null)
+        {
+            var previewLoop = _loop;
+            _loop = null;
+            await previewLoop.DisposeAsync();
+        }
+
         _runtime = runtime;
-        _enableItem.Enabled = true;
+        _enableItem.Enabled = runtime.CanAuthenticate;
         _pauseItem.Enabled = true;
         _settingsWindow?.SetRuntime(runtime);
         UpdateStatus("Client ID saved — restoring Twitch session…", warn: false);
@@ -113,6 +131,8 @@ public sealed class TrayHost : IDisposable
                 UpdateStatus(StatusText.ForTick(tick), warn: tick.Evaluation.Decision.Kind == DecisionKind.Blocked);
                 _ = _dispatcher.InvokeAsync(() =>
                 {
+                    UpdateMenuState(rules);
+                    UpdateTickDetails(tick, runtime);
                     if (_settingsWindow is { IsLoaded: true } window)
                     {
                         window.ReportTick(tick, rules);
@@ -122,18 +142,32 @@ public sealed class TrayHost : IDisposable
             _loop.RulesError += message => UpdateStatus(message, warn: true);
             _loop.RulesRecovered += message => UpdateStatus(message, warn: true);
             runtime.Session.StateChanged += (login, connected, message) =>
+            {
                 UpdateStatus(StatusText.ForSession(login, connected, message), warn: !connected);
+                _ = _dispatcher.InvokeAsync(() =>
+                    _accountStatusItem.Text = connected
+                        ? $"Twitch account: {login ?? "connected"}"
+                        : "Twitch account: disconnected");
+            };
 
-            var restored = await runtime.Session.TryRestoreAsync();
             await _loop.ReloadRulesAsync();
             UpdateMenuState(_loop.CurrentRules);
 
-            if (!restored)
+            if (runtime.CanAuthenticate)
             {
-                UpdateStatus("Twitch is not connected — sign in from settings.", warn: true);
+                var restored = await runtime.Session.TryRestoreAsync();
+                if (!restored)
+                {
+                    UpdateStatus("Twitch is not connected — sign in from settings.", warn: true);
+                }
+
+                StartTokenValidationSchedule(runtime);
+            }
+            else
+            {
+                UpdateStatus("Local preview is active. Twitch requests and writes are disabled until a Client ID is saved.", warn: false);
             }
 
-            StartTokenValidationSchedule(runtime);
             _loop.Start();
         }
         catch (Exception exception)
@@ -142,10 +176,6 @@ public sealed class TrayHost : IDisposable
         }
     }
 
-    /// <summary>
-    /// Runs the hourly token-validation schedule: an immediate validation, then
-    /// a quiet 15-minute check that only calls Twitch when the hour is due.
-    /// </summary>
     private void StartTokenValidationSchedule(AppRuntime runtime)
     {
         var scheduler = runtime.GetOrCreateValidationScheduler();
@@ -157,10 +187,21 @@ public sealed class TrayHost : IDisposable
             {
                 try
                 {
-                    var outcome = await scheduler.TickAsync(token);
-                    if (outcome == TokenValidationOutcome.ReconnectRequired)
+                    if (!runtime.Session.IsConnected && runtime.Session.ShouldRetryRestore)
                     {
-                        UpdateStatus("Twitch authorization was revoked — sign in again from settings.", warn: true);
+                        if (await runtime.Session.TryRestoreAsync(token))
+                        {
+                            scheduler.Invalidate();
+                            UpdateStatus("Stored Twitch authorization restored.", warn: false);
+                        }
+                    }
+                    else
+                    {
+                        var outcome = await scheduler.TickAsync(token);
+                        if (outcome == TokenValidationOutcome.ReconnectRequired)
+                        {
+                            UpdateStatus("Twitch authorization was revoked — sign in again from settings.", warn: true);
+                        }
                     }
                 }
                 catch (OperationCanceledException)
@@ -243,6 +284,25 @@ public sealed class TrayHost : IDisposable
 
         _enableItem.Text = rules.AutomationEnabled ? "Disable automation" : "Enable automation";
         _pauseItem.Text = rules.Paused ? "Resume automation" : "Pause automation";
+        _enableItem.Enabled = _runtime?.CanAuthenticate == true;
+        _pauseItem.Enabled = _runtime is not null;
+    }
+
+    private void UpdateTickDetails(RuntimeTickResult tick, AppRuntime runtime)
+    {
+        _accountStatusItem.Text = runtime.Session.IsConnected
+            ? $"Twitch account: {runtime.Session.BroadcasterLogin ?? runtime.Session.BroadcasterId}"
+            : "Twitch account: disconnected";
+        _obsStatusItem.Text = tick.Obs is { } obs ? StatusText.ForObsObservation(obs) : "OBS: unavailable.";
+        _twitchStatusItem.Text = tick.Twitch is { } twitch
+            ? StatusText.ForTwitchObservation(twitch)
+            : "Twitch channel: unavailable.";
+        var current = tick.Twitch?.CurrentCategoryName ?? tick.Twitch?.CurrentCategoryId ?? "unknown";
+        var desired = tick.Evaluation.Decision.CategoryName ?? tick.Evaluation.Decision.CategoryId ?? "none";
+        _categoryStatusItem.Text = $"Category: {current} → {desired}";
+        _safetyStatusItem.Text =
+            $"Safety: {(tick.State.ManualHold ? "manual hold" : "no hold")}; " +
+            $"{(tick.IsPinned ? "pin active" : "no pin")}; {tick.Evaluation.Decision.Reason}";
     }
 
     private void OpenSettings()
@@ -253,7 +313,8 @@ public sealed class TrayHost : IDisposable
             return;
         }
 
-        _settingsWindow = new SettingsWindow(_composition, _runtime, AdoptRuntime);
+        _settingsWindow = new SettingsWindow(_composition, _runtime, AdoptRuntime,
+            SnapshotActivity(), RecordActivity);
         _settingsWindow.Closed += (_, _) => _settingsWindow = null;
         _settingsWindow.Show();
     }
@@ -262,8 +323,15 @@ public sealed class TrayHost : IDisposable
     {
         _notifyIcon.Visible = false;
         _validationCancellationTokenSource?.Cancel();
+        _runtime?.Session.CancelSignIn();
+        var stopLoopTask = _loop?.StopAsync();
         _ = _dispatcher.InvokeAsync(async () =>
         {
+            if (stopLoopTask is not null)
+            {
+                await stopLoopTask;
+            }
+
             if (_validationTask is not null)
             {
                 try
@@ -291,6 +359,13 @@ public sealed class TrayHost : IDisposable
             return;
         }
 
+        var isNewStatus = !string.Equals(_lastStatusMessage, message, StringComparison.Ordinal);
+        _lastStatusMessage = message;
+        if (isNewStatus)
+        {
+            RecordActivity(message);
+        }
+
         _ = _dispatcher.InvokeAsync(() =>
         {
             if (_disposed)
@@ -303,9 +378,35 @@ public sealed class TrayHost : IDisposable
             _notifyIcon.Text = text;
             if (_settingsWindow is { IsLoaded: true } window)
             {
-                window.ReportStatus(message, warn);
+                window.ReportStatus(message, warn, recordActivity: false);
             }
         });
+    }
+
+    private void RecordActivity(string message)
+    {
+        lock (_activitySync)
+        {
+            if (_recentActivity.Count > 0 &&
+                string.Equals(_recentActivity.Last(), message, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _recentActivity.Enqueue(message);
+            while (_recentActivity.Count > 200)
+            {
+                _recentActivity.Dequeue();
+            }
+        }
+    }
+
+    private string[] SnapshotActivity()
+    {
+        lock (_activitySync)
+        {
+            return _recentActivity.ToArray();
+        }
     }
 
     public void Dispose()

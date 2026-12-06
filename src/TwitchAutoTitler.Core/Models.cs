@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace TwitchAutoTitler.Core;
 
 public readonly record struct ProcessInstanceKey(
@@ -15,7 +17,8 @@ public sealed record ProcessObservation(
     ProcessInstanceKey Instance,
     DateTimeOffset ObservedAtUtc,
     bool IsRunning,
-    bool IsForeground);
+    bool IsForeground,
+    string? DisplayName = null);
 
 public sealed record ObsSourceObservation(
     string SourceIdentity,
@@ -64,7 +67,17 @@ public sealed record GameMapping(
     string? CategoryId,
     string? CategoryName,
     int Priority = 0,
-    bool Enabled = true);
+    bool Enabled = true)
+{
+    public string? SteamAppId { get; init; }
+    public IReadOnlyList<string>? AdditionalExecutableIdentities { get; init; }
+
+    [JsonIgnore]
+    public IEnumerable<string> AllExecutableIdentities =>
+        new[] { ExecutableIdentity }
+            .Concat(AdditionalExecutableIdentities ?? Array.Empty<string>())
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+}
 
 public enum SceneRuleAction
 {
@@ -86,10 +99,6 @@ public sealed record AutomationRules
     public const int CurrentSchemaVersion = 1;
 
     public int SchemaVersion { get; init; } = CurrentSchemaVersion;
-    /// <summary>
-    /// Explicit write enable. New and migrated configurations stay in preview
-    /// mode until the user deliberately enables automation.
-    /// </summary>
     public bool AutomationEnabled { get; init; }
     public bool Paused { get; init; }
     public TimeSpan StabilityDelay { get; init; } = TimeSpan.FromSeconds(15);
@@ -116,7 +125,8 @@ public sealed record DecisionState(
     PendingCandidate? Pending = null,
     bool ManualHold = false,
     bool OwnWriteInFlight = false,
-    IReadOnlySet<string>? InvalidCategoryIds = null)
+    IReadOnlySet<string>? InvalidCategoryIds = null,
+    bool ResumePending = false)
 {
     public static DecisionState Empty { get; } = new();
 }
@@ -167,7 +177,8 @@ public sealed record CandidatePreview(
     bool IsForeground,
     bool HasExplicitCaptureHint,
     bool IsBlacklisted,
-    bool IsEligible);
+    bool IsEligible,
+    ProcessInstanceKey? Instance = null);
 
 public sealed record CategoryDecision(
     DecisionKind Kind,

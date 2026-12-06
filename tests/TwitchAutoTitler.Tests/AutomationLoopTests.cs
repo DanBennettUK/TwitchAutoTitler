@@ -18,13 +18,45 @@ public sealed class AutomationLoopTests
     }
 
     [Fact]
+    public async Task MissingFirstRunRulesCreateDisarmedConfigurationForPreview()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-first-run-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "rules.json");
+        try
+        {
+            var (loop, writer, _) = await CreateLoop(withRules: false, rulesPathOverride: path);
+
+            await loop.ReloadRulesAsync();
+            await loop.TickOnceAsync();
+
+            Assert.NotNull(loop.CurrentRules);
+            Assert.False(loop.CurrentRules!.AutomationEnabled);
+            Assert.True(File.Exists(path));
+            Assert.True(File.Exists($"{path}.bak"));
+            Assert.Equal(0, writer.WriteCount);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task TickWithoutSessionDoesNothing()
     {
         var (loop, writer, _) = await CreateLoop(withRules: true, connectedSession: false);
+        var ticks = new List<RuntimeTickResult>();
+        loop.TickCompleted += (result, _) => ticks.Add(result);
 
         await loop.TickOnceAsync();
 
         Assert.Equal(0, writer.WriteCount);
+        var tick = Assert.Single(ticks);
+        Assert.Equal(DecisionReason.TwitchUnavailable, tick.Evaluation.Decision.Reason);
+        Assert.Equal("1", tick.Evaluation.Decision.CategoryId);
+        Assert.Single(tick.Evaluation.Candidates);
+        Assert.Single(tick.Processes ?? Array.Empty<ProcessObservation>());
     }
 
     [Fact]
@@ -35,6 +67,66 @@ public sealed class AutomationLoopTests
         await loop.SignOutAsync();
 
         Assert.False(session.IsConnected);
+    }
+
+    [Theory]
+    [InlineData("pause")]
+    [InlineData("disable")]
+    [InlineData("signout")]
+    public async Task StopCommandCancelsBlockedObservationBeforeAnyWrite(string command)
+    {
+        var (loop, writer, twitch, session) = await CreateStopCommandLoop();
+        await loop.ReloadRulesAsync();
+        twitch.BlockObservation = true;
+
+        var tick = loop.TickOnceAsync();
+        await twitch.ObservationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        switch (command)
+        {
+            case "pause":
+                await loop.SetPausedAsync(true);
+                Assert.True(loop.CurrentRules!.Paused);
+                break;
+            case "disable":
+                await loop.SetAutomationEnabledAsync(false);
+                Assert.False(loop.CurrentRules!.AutomationEnabled);
+                break;
+            case "signout":
+                await loop.SignOutAsync();
+                Assert.False(session.IsConnected);
+                break;
+        }
+
+        await tick;
+        Assert.Equal(0, writer.WriteCount);
+    }
+
+    [Fact]
+    public async Task FailedDisableSaveLeavesAutomationDisarmedInMemory()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-save-failure-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var rulesPath = Path.Combine(directory, "rules.json");
+        await new RuleConfigurationStore().SaveAsync(rulesPath, new AutomationRules
+        {
+            AutomationEnabled = true
+        });
+        try
+        {
+            var (loop, _, _) = await CreateLoop(withRules: false, rulesPathOverride: rulesPath);
+            await loop.ReloadRulesAsync();
+            File.Delete(rulesPath);
+            Directory.CreateDirectory(rulesPath);
+
+            await Assert.ThrowsAnyAsync<UnauthorizedAccessException>(
+                () => loop.SetAutomationEnabledAsync(false));
+
+            Assert.False(loop.CurrentRules!.AutomationEnabled);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -90,7 +182,7 @@ public sealed class AutomationLoopTests
             await loop.TickOnceAsync();
 
             var error = Assert.Single(errors);
-            Assert.Contains("Rules could not be loaded", error);
+            Assert.Contains("Couldn't open your saved rules", error);
         }
         finally
         {
@@ -112,8 +204,6 @@ public sealed class AutomationLoopTests
                 AutomationEnabled = true,
                 Mappings = new[] { new GameMapping("game-a.exe", "Game A", "1", "Category 1") }
             };
-            // Produce a valid primary + backup pair (the first save has no prior
-            // file to back up; the second save copies it), then corrupt the primary.
             var store = new RuleConfigurationStore();
             await store.SaveAsync(rulesPath, rules);
             await store.SaveAsync(rulesPath, rules);
@@ -129,8 +219,8 @@ public sealed class AutomationLoopTests
             await loop.TickOnceAsync();
 
             var recovery = Assert.Single(recoveries);
-            Assert.Contains("recovered from backup", recovery);
-            Assert.Single(errors); // The primary failure is still surfaced.
+            Assert.Contains("restored from a backup", recovery);
+            Assert.Single(errors);
         }
         finally
         {
@@ -181,7 +271,7 @@ public sealed class AutomationLoopTests
 
             Assert.Empty(recoveries);
             Assert.Equal(2, errors.Count);
-            Assert.Contains("Backup configuration also failed", errors[1]);
+            Assert.Contains("the backup", errors[1]);
         }
         finally
         {
@@ -196,19 +286,16 @@ public sealed class AutomationLoopTests
         var ticks = new List<RuntimeTickResult>();
         loop.TickCompleted += (result, _) => ticks.Add(result);
 
-        // First tick: pending stability delay, no write attempted.
         await loop.TickOnceAsync();
         Assert.Equal(DecisionKind.Pending, ticks[0].Evaluation.Decision.Kind);
 
-        // Advance past the stability delay: the write throws, the runtime catches
-        // it, and the loop surfaces a blocked decision instead of crashing.
         ((SettableTime)loopTime!).SetUtcNow(Start.AddSeconds(15));
         await loop.TickOnceAsync();
 
         Assert.Equal(2, ticks.Count);
         var tick = ticks[1];
         Assert.Equal(DecisionKind.Blocked, tick.Evaluation.Decision.Kind);
-        Assert.Contains("unexpectedly", tick.Evaluation.Decision.Explanation);
+        Assert.Contains("The category update failed", tick.Evaluation.Decision.Explanation);
         Assert.Equal(1, writer.WriteCount);
     }
 
@@ -264,6 +351,27 @@ public sealed class AutomationLoopTests
             twitch,
             new CategoryUpdateCoordinator(twitch, new FakeWriter(), RefreshNever));
         return (new AutomationLoop(runtime, session, new RuleConfigurationStore(), rulesPath), session);
+    }
+
+    private static async Task<(AutomationLoop Loop, FakeWriter Writer, FakeTwitchSource Twitch, FakeSession Session)> CreateStopCommandLoop()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"titler-stop-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var rulesPath = Path.Combine(directory, "rules.json");
+        await new RuleConfigurationStore().SaveAsync(rulesPath, new AutomationRules
+        {
+            AutomationEnabled = true,
+            Mappings = new[] { new GameMapping("game-a.exe", "Game A", "1", "Category 1") }
+        });
+
+        var twitch = new FakeTwitchSource();
+        var writer = new FakeWriter();
+        var session = new FakeSession(connected: true);
+        var runtime = new AutomationRuntime(
+            new FakeProcessSource(), new FakeObsSource(), twitch,
+            new CategoryUpdateCoordinator(twitch, writer, RefreshNever));
+        var loop = new AutomationLoop(runtime, session, new RuleConfigurationStore(), rulesPath);
+        return (loop, writer, twitch, session);
     }
 
     private static Task<string?> RefreshNever(string _, CancellationToken __) =>
@@ -347,10 +455,25 @@ public sealed class AutomationLoopTests
 
     private sealed class FakeTwitchSource : ITwitchObservationProvider, ITwitchApiReader
     {
+        public bool BlockObservation { get; set; }
+
+        public TaskCompletionSource ObservationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public ValueTask<TwitchObservation> ObserveAsync(
             DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(new TwitchObservation(
-                observedAtUtc, true, true, true, "old", "Old Category"));
+            ObserveCoreAsync(observedAtUtc, cancellationToken);
+
+        private async ValueTask<TwitchObservation> ObserveCoreAsync(
+            DateTimeOffset observedAtUtc, CancellationToken cancellationToken)
+        {
+            if (BlockObservation)
+            {
+                ObservationStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
+            return new TwitchObservation(observedAtUtc, true, true, true, "old", "Old Category");
+        }
 
         public Task<TwitchChannel?> GetChannelAsync(
             string accessToken, string broadcasterId, CancellationToken cancellationToken = default) =>

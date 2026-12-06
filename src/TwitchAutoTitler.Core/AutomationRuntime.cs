@@ -4,19 +4,17 @@ public sealed record RuntimeTickResult(
     DecisionEvaluation Evaluation,
     UpdateResult? Update,
     DecisionState State,
-    string Explanation)
+    string Explanation,
+    IReadOnlyList<ProcessObservation>? Processes = null,
+    ObsObservation? Obs = null,
+    TwitchObservation? Twitch = null,
+    bool IsPinned = false,
+    UpdateResult? LastUpdate = null)
 {
     public static RuntimeTickResult FromEvaluation(DecisionEvaluation evaluation) =>
         new(evaluation, null, evaluation.NextState, evaluation.Decision.Explanation);
 }
 
-/// <summary>
-/// Orchestrates one automation cycle: gather a provider snapshot, evaluate the
-/// deterministic engine, and execute a recommended change through the single-writer
-/// coordinator. Own writes are tracked so the engine's external-change detection
-/// never misreads our own confirmed category as a manual edit, and no stale
-/// follow-up write is ever queued.
-/// </summary>
 public sealed class AutomationRuntime
 {
     private readonly IProcessObservationProvider _processProvider;
@@ -39,8 +37,35 @@ public sealed class AutomationRuntime
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    /// <summary>True while a coordinator write is in flight for this runtime.</summary>
     public bool IsBusy => _coordinator.IsBusy;
+
+    public void InvalidateTwitchObservation()
+    {
+        if (_twitchProvider is ITwitchObservationCache cache)
+        {
+            cache.Invalidate();
+        }
+    }
+
+    public async Task<RuntimeTickResult> PreviewAsync(
+        AutomationRules rules,
+        DecisionState state,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        ArgumentNullException.ThrowIfNull(state);
+        var processes = await _processProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
+        var obs = await _obsProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
+        var nowUtc = _timeProvider.GetUtcNow();
+        var disconnectedTwitch = new TwitchObservation(nowUtc,
+            IsConnected: false, IsAuthorized: false, IsLive: false, null, null);
+        var evaluation = DecisionEngine.Evaluate(
+            rules, state,
+            new ProviderSnapshot(nowUtc, processes, obs, disconnectedTwitch),
+            nowUtc);
+        return new RuntimeTickResult(evaluation, null, evaluation.NextState,
+            evaluation.Decision.Explanation, processes, obs, disconnectedTwitch, rules.Pin is not null);
+    }
 
     public async Task<RuntimeTickResult> TickAsync(
         AutomationRules rules,
@@ -53,47 +78,43 @@ public sealed class AutomationRuntime
         ArgumentNullException.ThrowIfNull(rules);
         ArgumentNullException.ThrowIfNull(state);
 
-        var observedAtUtc = _timeProvider.GetUtcNow();
-
         TwitchObservation twitch;
         ObsObservation obs;
         IReadOnlyList<ProcessObservation> processes;
         try
         {
-            twitch = await _twitchProvider.ObserveAsync(observedAtUtc, cancellationToken);
-            obs = await _obsProvider.ObserveAsync(observedAtUtc, cancellationToken);
-            processes = await _processProvider.ObserveAsync(observedAtUtc, cancellationToken);
+            twitch = await _twitchProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
+            obs = await _obsProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
+            processes = await _processProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch (Exception exception)
+        catch (Exception)
         {
-            // A provider failure must never trigger a write; treat the cycle as blocked
-            // and drop pending work so a reconnect starts from a fresh baseline.
             var blockedState = state with { Pending = null, OwnWriteInFlight = false };
             var failureEvaluation = new DecisionEvaluation(
                 new CategoryDecision(
                     DecisionKind.Blocked, DecisionReason.TwitchUnavailable, _timeProvider.GetUtcNow(),
                     null, null, null, null,
-                    $"A provider observation failed; no write was considered: {exception.Message}"),
+                    "Couldn't check the game and stream status. No category change was made."),
                 blockedState,
                 Array.Empty<CandidatePreview>());
             return RuntimeTickResult.FromEvaluation(failureEvaluation);
         }
 
         var nowUtc = _timeProvider.GetUtcNow();
-        var snapshot = new ProviderSnapshot(observedAtUtc, processes, obs, twitch);
+        var snapshot = new ProviderSnapshot(nowUtc, processes, obs, twitch);
         var evaluation = DecisionEngine.Evaluate(rules, state, snapshot, nowUtc);
 
         if (evaluation.Decision.Kind != DecisionKind.RecommendChange ||
             string.IsNullOrWhiteSpace(evaluation.Decision.CategoryId))
         {
-            return RuntimeTickResult.FromEvaluation(evaluation);
+            return new RuntimeTickResult(evaluation, null, evaluation.NextState,
+                evaluation.Decision.Explanation, processes, obs, twitch, rules.Pin is not null);
         }
 
-        // Never stack a second write behind one already in flight.
         if (state.OwnWriteInFlight || _coordinator.IsBusy)
         {
             var heldState = evaluation.NextState with { Pending = null, OwnWriteInFlight = state.OwnWriteInFlight };
@@ -102,10 +123,11 @@ public sealed class AutomationRuntime
                     DecisionKind.Blocked, DecisionReason.Cooldown, nowUtc,
                     evaluation.Decision.CategoryId, evaluation.Decision.CategoryName,
                     evaluation.Decision.WinningExecutableIdentity, null,
-                    "A category update is already in flight; the newer desired state was dropped."),
+                    "A category update is already running. The latest game selection will be checked next."),
                 heldState,
                 evaluation.Candidates);
-            return RuntimeTickResult.FromEvaluation(heldEvaluation);
+            return new RuntimeTickResult(heldEvaluation, null, heldState,
+                heldEvaluation.Decision.Explanation, processes, obs, twitch, rules.Pin is not null);
         }
 
         var request = new UpdateRequest(
@@ -113,7 +135,9 @@ public sealed class AutomationRuntime
             evaluation.Decision.CategoryName ?? evaluation.Decision.CategoryId!,
             evaluation.Decision.WinningExecutableIdentity ?? string.Empty,
             evaluation.Decision.Reason,
-            evaluation.Decision.Explanation);
+            evaluation.Decision.Explanation,
+            evaluation.Decision.Reason == DecisionReason.Pinned ? null : state.Pending,
+            obs.ProgramSceneName);
 
         var inFlightState = evaluation.NextState with { OwnWriteInFlight = true, Pending = null };
         UpdateResult update;
@@ -129,26 +153,23 @@ public sealed class AutomationRuntime
         {
             throw;
         }
-        catch (Exception exception)
+        catch (Exception)
         {
-            // The coordinator surfaced an unexpected failure: no state advance that
-            // could mask an external edit, and no retry loop from stale state.
             var failedState = inFlightState with { OwnWriteInFlight = false };
             var failedEvaluation = new DecisionEvaluation(
                 new CategoryDecision(
                     DecisionKind.Blocked, DecisionReason.TwitchUnavailable, _timeProvider.GetUtcNow(),
                     request.CategoryId, request.CategoryName, request.WinningExecutableIdentity, null,
-                    $"The category update failed unexpectedly: {exception.Message}"),
+                    "The category update failed. Check Twitch before trying again."),
                 failedState,
                 evaluation.Candidates);
-            return new RuntimeTickResult(failedEvaluation, null, failedState, failedEvaluation.Decision.Explanation);
+            return new RuntimeTickResult(failedEvaluation, null, failedState,
+                failedEvaluation.Decision.Explanation, processes, obs, twitch, rules.Pin is not null);
         }
 
         var confirmedAtUtc = _timeProvider.GetUtcNow();
         var nextState = update.Outcome switch
         {
-            // Our own confirmed write: record it as automatic so cooldown applies and
-            // the confirmed value becomes the new external-change baseline.
             UpdateOutcome.Confirmed => inFlightState with
             {
                 OwnWriteInFlight = false,
@@ -157,13 +178,11 @@ public sealed class AutomationRuntime
                 LastObservedCategoryId = update.ConfirmedCategoryId ?? update.CategoryId,
                 ManualHold = false
             },
-            // Twitch already matched: refresh the baseline without cooldown side effects.
             UpdateOutcome.SkippedAlreadyCurrent => inFlightState with
             {
                 OwnWriteInFlight = false,
                 LastObservedCategoryId = update.ConfirmedCategoryId ?? update.CategoryId
             },
-            // The write was uncertain or raced an external edit: hold for manual resume.
             UpdateOutcome.FailedHoldRequired => inFlightState with
             {
                 OwnWriteInFlight = false,
@@ -191,7 +210,8 @@ public sealed class AutomationRuntime
             cache.RecordCategory(update.ConfirmedCategoryId, request.CategoryName);
         }
 
-        return new RuntimeTickResult(evaluation, update, nextState, update.Explanation);
+        return new RuntimeTickResult(evaluation, update, nextState, update.Explanation,
+            processes, obs, twitch, rules.Pin is not null);
     }
 
     private static IReadOnlySet<string> AddInvalidCategory(
@@ -222,15 +242,36 @@ public sealed class AutomationRuntime
                 return false;
             }
 
-            var observedAtUtc = _timeProvider.GetUtcNow();
-            var twitch = await _twitchProvider.ObserveAsync(observedAtUtc, cancellationToken);
-            var obs = await _obsProvider.ObserveAsync(observedAtUtc, cancellationToken);
-            var processes = await _processProvider.ObserveAsync(observedAtUtc, cancellationToken);
+            var twitch = await ObserveTwitchAsync(_timeProvider.GetUtcNow(), forceRefresh: true, cancellationToken);
+            var obs = await _obsProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
+            var processes = await _processProvider.ObserveAsync(_timeProvider.GetUtcNow(), cancellationToken);
             var nowUtc = _timeProvider.GetUtcNow();
+            if (request.QualifiedCandidate is { } qualified)
+            {
+                if (qualified.CategoryId != request.CategoryId ||
+                    qualified.EligibleSinceUtc + rules.StabilityDelay > nowUtc ||
+                    !string.Equals(qualified.ProgramSceneName, obs.ProgramSceneName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (qualified.WinnerInstance is { } qualifiedInstance &&
+                    !processes.Any(process => process.IsRunning && process.Instance == qualifiedInstance &&
+                        process.ObservedAtUtc <= nowUtc && nowUtc - process.ObservedAtUtc <= rules.MaxProcessAge))
+                {
+                    return false;
+                }
+            }
+
+            if (!string.Equals(request.ProgramSceneName, obs.ProgramSceneName, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             var check = DecisionEngine.Evaluate(
                 rules with { StabilityDelay = TimeSpan.Zero },
                 state with { Pending = null },
-                new ProviderSnapshot(observedAtUtc, processes, obs, twitch),
+                new ProviderSnapshot(nowUtc, processes, obs, twitch),
                 nowUtc);
 
             if (isCurrentSession is not null && !isCurrentSession())
@@ -253,4 +294,12 @@ public sealed class AutomationRuntime
             return false;
         }
     }
+
+    private ValueTask<TwitchObservation> ObserveTwitchAsync(
+        DateTimeOffset observedAtUtc,
+        bool forceRefresh,
+        CancellationToken cancellationToken) =>
+        forceRefresh && _twitchProvider is ITwitchFreshObservationProvider freshProvider
+            ? freshProvider.ObserveFreshAsync(observedAtUtc, cancellationToken)
+            : _twitchProvider.ObserveAsync(observedAtUtc, cancellationToken);
 }

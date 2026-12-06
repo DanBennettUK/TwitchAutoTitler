@@ -64,9 +64,23 @@ public static class RuleValidation
                 errors.Add($"Mapping '{mapping.ExecutableIdentity}' has an empty display name.");
             }
 
-            if (!mappingIds.Add(mapping.ExecutableIdentity))
+            foreach (var identity in mapping.AllExecutableIdentities)
             {
-                errors.Add($"Duplicate mapping identity: {mapping.ExecutableIdentity}.");
+                if (string.IsNullOrWhiteSpace(identity))
+                {
+                    errors.Add($"Mapping '{mapping.ExecutableIdentity}' has an empty executable identity.");
+                    continue;
+                }
+
+                if (!mappingIds.Add(identity))
+                {
+                    errors.Add($"Duplicate mapping identity: {identity}.");
+                }
+            }
+
+            if (mapping.SteamAppId is not null && !uint.TryParse(mapping.SteamAppId, out _))
+            {
+                errors.Add($"Mapping '{mapping.ExecutableIdentity}' has an invalid Steam app ID.");
             }
 
             if (mapping.Priority is < -1000 or > 1000)

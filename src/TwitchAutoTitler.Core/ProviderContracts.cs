@@ -21,7 +21,13 @@ public interface ITwitchObservationProvider
         CancellationToken cancellationToken = default);
 }
 
-/// <summary>Optional cache hooks for a provider that records a confirmed writer update.</summary>
+public interface ITwitchFreshObservationProvider
+{
+    ValueTask<TwitchObservation> ObserveFreshAsync(
+        DateTimeOffset observedAtUtc,
+        CancellationToken cancellationToken = default);
+}
+
 public interface ITwitchObservationCache
 {
     void RecordCategory(string categoryId, string? categoryName);

@@ -34,7 +34,7 @@ public sealed class TokenValidationSchedulerTests
         var outcome = await scheduler.TickAsync();
 
         Assert.Equal(TokenValidationOutcome.Connected, outcome);
-        Assert.Equal(1, oauth.ValidateCount); // Still only the startup validation.
+        Assert.Equal(1, oauth.ValidateCount);
     }
 
     [Fact]
@@ -59,8 +59,6 @@ public sealed class TokenValidationSchedulerTests
         oauth.ValidationResult = Validation(Scopes);
         await scheduler.TickAsync();
 
-        // The token now validates as unauthorized; the refresh returns a new token
-        // that validates successfully.
         clock.SetUtcNow(Start.AddHours(2));
         oauth.ValidateResults.Enqueue(new TwitchHttpException(401, "invalid token", null));
         oauth.ValidateResults.Enqueue(Validation(Scopes));
@@ -83,7 +81,6 @@ public sealed class TokenValidationSchedulerTests
         await scheduler.TickAsync();
 
         clock.SetUtcNow(Start.AddHours(2));
-        // Both the original token and the refreshed replacement are rejected.
         oauth.ValidateResults.Enqueue(new TwitchHttpException(401, "invalid token", null));
         oauth.ValidateResults.Enqueue(new TwitchHttpException(401, "invalid token", null));
         oauth.RefreshResult = TokenSet("fresh-token", "fresh-refresh");
@@ -108,7 +105,7 @@ public sealed class TokenValidationSchedulerTests
         var outcome = await scheduler.TickAsync();
 
         Assert.Equal(TokenValidationOutcome.ValidationUnavailable, outcome);
-        Assert.True(session.IsConnected); // Session preserved for the next cycle.
+        Assert.True(session.IsConnected);
 
         clock.SetUtcNow(Start.AddHours(2).AddMinutes(1));
         oauth.ValidateResults.Enqueue(Validation(Scopes));
@@ -153,7 +150,7 @@ public sealed class TokenValidationSchedulerTests
         await scheduler.TickAsync();
 
         scheduler.Invalidate();
-        var outcome = await scheduler.TickAsync(); // Same clock instant; still must validate.
+        var outcome = await scheduler.TickAsync();
 
         Assert.Equal(TokenValidationOutcome.Connected, outcome);
         Assert.Equal(2, oauth.ValidateCount);
@@ -192,7 +189,6 @@ public sealed class TokenValidationSchedulerTests
         public override DateTimeOffset GetUtcNow() => _now;
     }
 
-    /// <summary>Exposes the session's protected setters for fixture wiring.</summary>
     private sealed class TestSession(
         ITwitchOAuthClient oauth,
         ITwitchTokenStore store,

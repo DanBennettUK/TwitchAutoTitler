@@ -1,0 +1,7 @@
+.deps/
+build/
+dist/
+**/bin/
+**/obj/
+*.user
+TestResults/

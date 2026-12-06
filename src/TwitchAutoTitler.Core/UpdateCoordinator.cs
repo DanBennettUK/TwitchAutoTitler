@@ -16,7 +16,9 @@ public sealed record UpdateRequest(
     string CategoryName,
     string WinningExecutableIdentity,
     DecisionReason Reason,
-    string DecisionExplanation);
+    string DecisionExplanation,
+    PendingCandidate? QualifiedCandidate = null,
+    string? ProgramSceneName = null);
 
 public sealed record UpdateResult(
     UpdateOutcome Outcome,
@@ -26,18 +28,14 @@ public sealed record UpdateResult(
     string Explanation,
     bool ManualHoldEntered = false);
 
-/// <summary>
-/// Single-writer coordinator between the deterministic engine and the Twitch
-/// writer. Desired state replaces older pending state. Every write is preceded
-/// by a fresh channel read and eligibility callback, then reconciled by bounded
-/// readback before another write is attempted.
-/// </summary>
 public sealed class CategoryUpdateCoordinator
 {
     private readonly ITwitchApiReader _reader;
     private readonly ITwitchCategoryWriter _writer;
     private readonly Func<string, CancellationToken, Task<string?>> _refreshAccessToken;
+    private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private DateTimeOffset? _retryNotBeforeUtc;
 
     public CategoryUpdateCoordinator(
         ITwitchApiReader reader,
@@ -48,10 +46,9 @@ public sealed class CategoryUpdateCoordinator
         _reader = reader ?? throw new ArgumentNullException(nameof(reader));
         _writer = writer ?? throw new ArgumentNullException(nameof(writer));
         _refreshAccessToken = refreshAccessToken ?? throw new ArgumentNullException(nameof(refreshAccessToken));
-        _ = timeProvider; // Retained for constructor compatibility; delays are bounded below.
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    /// <summary>At most one update is in flight; a newer desired state is dropped in favor of a later tick.</summary>
     public bool IsBusy => _writeGate.CurrentCount == 0;
 
     public async Task<UpdateResult> ApplyAsync(
@@ -71,11 +68,16 @@ public sealed class CategoryUpdateCoordinator
 
         if (!await _writeGate.WaitAsync(0, cancellationToken))
         {
-            return Skipped(request, "Another update is already in flight; the newer desired state replaces it.");
+            return Skipped(request, "A category update is already running. The next check will use the latest game selection.");
         }
 
         try
         {
+            if (_retryNotBeforeUtc is { } retryNotBefore && _timeProvider.GetUtcNow() < retryNotBefore)
+            {
+                return Failed(request, "Twitch asked us to wait before trying another category change.");
+            }
+
             return await ApplyLockedAsync(
                 request, token, broadcaster, state, cancellationToken, verifyEligibility);
         }
@@ -97,27 +99,22 @@ public sealed class CategoryUpdateCoordinator
             accessToken, broadcasterId, allowRefresh: true, cancellationToken);
         if (preflight.Status == ChannelReadStatus.Unauthorized)
         {
-            return AuthorizationFailure(request, "Authorization failed while reading the channel before the update.");
+            return AuthorizationFailure(request, "Sign in to Twitch again before changing the category.");
         }
 
         if (preflight.Status != ChannelReadStatus.Success || preflight.Channel is null)
         {
-            return Failed(request, preflight.Error ?? "The Twitch channel could not be read before the update.");
+            if (preflight.RetryAfter is { } retryAfter)
+            {
+                ScheduleRetry(retryAfter);
+            }
+
+            return Failed(request, preflight.Error ?? "Couldn't check your Twitch channel before changing the category.");
         }
 
         var effectiveToken = preflight.AccessToken;
         var refreshUsed = preflight.RefreshUsed;
         var oldCategoryId = preflight.Channel.GameId;
-        if (string.Equals(oldCategoryId, request.CategoryId, StringComparison.Ordinal))
-        {
-            return new UpdateResult(
-                UpdateOutcome.SkippedAlreadyCurrent,
-                request.CategoryId,
-                oldCategoryId,
-                0,
-                "Twitch already shows the desired category; no write was sent.");
-        }
-
         if (state.LastObservedCategoryId is not null &&
             !string.Equals(oldCategoryId, state.LastObservedCategoryId, StringComparison.Ordinal))
         {
@@ -126,27 +123,79 @@ public sealed class CategoryUpdateCoordinator
                 request.CategoryId,
                 oldCategoryId,
                 0,
-                "The Twitch category changed outside this app before the write; manual hold is required.",
+                "The Twitch category changed outside this plugin. Select Resume to continue.",
                 ManualHoldEntered: true);
         }
 
-        var lastError = "The category update could not be confirmed by readback.";
+        if (string.Equals(oldCategoryId, request.CategoryId, StringComparison.Ordinal))
+        {
+            return new UpdateResult(
+                UpdateOutcome.SkippedAlreadyCurrent,
+                request.CategoryId,
+                oldCategoryId,
+                0,
+                "Twitch already shows this category. No change was needed.");
+        }
+
+        var lastError = "Twitch didn't confirm the category change.";
         for (var attempt = 1; attempt <= MaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (attempt > 1)
+            {
+                var retryRead = await ReadChannelWithRefreshAsync(
+                    effectiveToken, broadcasterId, allowRefresh: !refreshUsed, cancellationToken);
+                if (retryRead.Status == ChannelReadStatus.Unauthorized)
+                {
+                    return AuthorizationFailure(request, "Sign in to Twitch again before retrying the category change.", attempt);
+                }
+
+                if (retryRead.Status != ChannelReadStatus.Success || retryRead.Channel is null)
+                {
+                    if (retryRead.RetryAfter is { } retryAfter)
+                    {
+                        ScheduleRetry(retryAfter);
+                    }
+
+                    return Failed(request, retryRead.Error ?? "Couldn't check your Twitch channel before retrying.");
+                }
+
+                effectiveToken = retryRead.AccessToken;
+                refreshUsed |= retryRead.RefreshUsed;
+                var retryCategoryId = retryRead.Channel.GameId;
+                if (string.Equals(retryCategoryId, request.CategoryId, StringComparison.Ordinal))
+                {
+                    return new UpdateResult(
+                        UpdateOutcome.SkippedAlreadyCurrent, request.CategoryId, retryCategoryId, attempt - 1,
+                        "Twitch already shows this category. No change was needed.");
+                }
+
+                if (!string.Equals(retryCategoryId, oldCategoryId, StringComparison.Ordinal))
+                {
+                    return new UpdateResult(
+                        UpdateOutcome.FailedHoldRequired, request.CategoryId, retryCategoryId, attempt - 1,
+                        "The Twitch category changed outside this plugin. Select Resume to continue.",
+                        ManualHoldEntered: true);
+                }
+            }
+
             if (verifyEligibility is not null && !await verifyEligibility(cancellationToken))
             {
-                return Skipped(request, "The game, OBS, Twitch or account state changed before the write; no stale update was sent.");
+                return Skipped(request, "The game or stream changed before the update. Checking the latest state.");
             }
 
             var uncertain = false;
+            var writeAccepted = false;
             try
             {
-                await _writer.UpdateCategoryAsync(effectiveToken, broadcasterId, request.CategoryId, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                using var writeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                await _writer.UpdateCategoryAsync(effectiveToken, broadcasterId, request.CategoryId, writeTimeout.Token);
+                writeAccepted = true;
             }
-            catch (TwitchTransportException exception)
+            catch (TwitchTransportException)
             {
-                lastError = exception.Message;
+                lastError = "Couldn't reach Twitch to confirm the category change.";
                 uncertain = true;
             }
             catch (TwitchHttpException exception) when (exception.IsUnauthorized && !refreshUsed)
@@ -159,27 +208,8 @@ public sealed class CategoryUpdateCoordinator
 
                 effectiveToken = refreshed.Token;
                 refreshUsed = true;
-                try
-                {
-                    await _writer.UpdateCategoryAsync(effectiveToken, broadcasterId, request.CategoryId, cancellationToken);
-                }
-                catch (TwitchTransportException refreshException)
-                {
-                    lastError = refreshException.Message;
-                    uncertain = true;
-                }
-                catch (TwitchHttpException refreshException)
-                {
-                    var failure = MapHttpFailure(request, refreshException, attempt);
-                    if (failure is not null)
-                    {
-                        return failure;
-                    }
-
-                    lastError = Describe(refreshException);
-                    await DelayBeforeRetryAsync(refreshException.RetryAfter, cancellationToken);
-                    continue;
-                }
+                lastError = "Twitch sign-in renewed. Checking the game and stream before trying again.";
+                continue;
             }
             catch (TwitchHttpException exception)
             {
@@ -190,16 +220,42 @@ public sealed class CategoryUpdateCoordinator
                 }
 
                 lastError = Describe(exception);
-                await DelayBeforeRetryAsync(exception.RetryAfter, cancellationToken);
-                continue;
+                if (exception.IsRateLimited)
+                {
+                    ScheduleRetry(exception.RetryAfter ?? TimeSpan.FromSeconds(30));
+                    return Failed(request, "Twitch is limiting category changes. Wait a little, then try again.");
+                }
+
+                uncertain = exception.StatusCode is >= 500 and <= 599;
+                if (!uncertain)
+                {
+                    return Failed(request, $"Twitch couldn't update the category. {lastError}");
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                lastError = "The category update timed out.";
+                uncertain = true;
             }
 
-            var confirmation = await ConfirmAsync(
-                effectiveToken,
-                broadcasterId,
-                oldCategoryId,
-                request.CategoryId,
-                cancellationToken);
+            ConfirmationResult confirmation;
+            try
+            {
+                confirmation = await ConfirmAsync(
+                    effectiveToken,
+                    broadcasterId,
+                    oldCategoryId,
+                    request.CategoryId,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return new UpdateResult(
+                    UpdateOutcome.FailedHoldRequired, request.CategoryId, null, attempt,
+                    "OBS stopped the update before Twitch confirmed the result. Check the category, then select Resume if needed.",
+                    ManualHoldEntered: true);
+            }
+
             switch (confirmation.Status)
             {
                 case ConfirmationStatus.Confirmed:
@@ -209,40 +265,41 @@ public sealed class CategoryUpdateCoordinator
                         confirmation.CategoryId,
                         attempt,
                         attempt == 1
-                            ? "The category update was confirmed by reading back the channel state."
-                            : $"The category update was confirmed on attempt {attempt} after a readback.");
+                            ? "Twitch confirmed the category change."
+                            : "Twitch confirmed the category change after a retry.");
                 case ConfirmationStatus.ExternalChange:
                     return new UpdateResult(
                         UpdateOutcome.FailedHoldRequired,
                         request.CategoryId,
                         confirmation.CategoryId,
                         attempt,
-                        "The channel category differed from both the old and desired values; manual hold is required.",
+                        "The Twitch category changed during the update. Check it, then select Resume to continue.",
                         ManualHoldEntered: true);
                 case ConfirmationStatus.Unauthorized:
-                    return AuthorizationFailure(request, "Authorization failed while confirming the category update.");
+                    return AuthorizationFailure(request, "Sign in to Twitch again to confirm the category change.");
                 case ConfirmationStatus.InvalidMapping:
                     return new UpdateResult(
                         UpdateOutcome.FailedInvalidMapping,
                         request.CategoryId,
                         null,
                         attempt,
-                        confirmation.Error ?? "The selected Twitch category is no longer valid.");
+                        confirmation.Error ?? "Twitch no longer recognizes this category. Choose it again in the rule.");
                 default:
-                    lastError = confirmation.Error ?? lastError;
-                    if (uncertain)
+                    if (confirmation.RetryAfter is { } confirmationRetryAfter)
                     {
-                        return new UpdateResult(
-                            UpdateOutcome.FailedHoldRequired,
-                            request.CategoryId,
-                            confirmation.CategoryId,
-                            attempt,
-                            "The write outcome was uncertain and the readback did not confirm it; manual hold is required.",
-                            ManualHoldEntered: true);
+                        ScheduleRetry(confirmationRetryAfter);
                     }
 
-                    await DelayBeforeRetryAsync(null, cancellationToken);
-                    break;
+                    lastError = confirmation.Error ?? lastError;
+                    return new UpdateResult(
+                        UpdateOutcome.FailedHoldRequired,
+                        request.CategoryId,
+                        confirmation.CategoryId,
+                        attempt,
+                        uncertain || writeAccepted
+                            ? "Twitch may have changed the category, but the result couldn't be checked. Review Twitch, then select Resume."
+                            : "Couldn't confirm the category change. Review Twitch, then select Resume.",
+                        ManualHoldEntered: true);
             }
         }
 
@@ -251,7 +308,7 @@ public sealed class CategoryUpdateCoordinator
             request.CategoryId,
             null,
             MaxAttempts,
-            $"The category update was not confirmed after {MaxAttempts} attempts: {lastError}");
+            $"Couldn't confirm the category change after {MaxAttempts} tries. {lastError}");
     }
 
     private async Task<(string? Token, UpdateResult? Result)> TryRefreshAsync(
@@ -263,18 +320,18 @@ public sealed class CategoryUpdateCoordinator
         {
             var refreshed = await _refreshAccessToken(currentToken, cancellationToken);
             return refreshed is null
-                ? (null, AuthorizationFailure(request, "Authorization expired and no refresh token is available."))
+                ? (null, AuthorizationFailure(request, "Your Twitch sign-in expired. Sign in again."))
                 : (refreshed, null);
         }
-        catch (TwitchTransportException exception)
+        catch (TwitchTransportException)
         {
-            return (null, Failed(request, $"Token refresh failed: {exception.Message}"));
+            return (null, Failed(request, "Couldn't renew your Twitch sign-in. Check your connection and try again."));
         }
         catch (TwitchHttpException exception)
         {
             return (null, exception.IsTransient
-                ? Failed(request, $"Token refresh failed: {Describe(exception)}")
-                : AuthorizationFailure(request, $"Authorization refresh failed: {Describe(exception)}"));
+                ? Failed(request, "Couldn't renew your Twitch sign-in. Check your connection and try again.")
+                : AuthorizationFailure(request, "Your Twitch sign-in expired. Sign in again."));
         }
         catch (TwitchAuthorizationException exception)
         {
@@ -292,7 +349,7 @@ public sealed class CategoryUpdateCoordinator
         {
             var channel = await _reader.GetChannelAsync(accessToken, broadcasterId, cancellationToken);
             return channel is null
-                ? ChannelReadResult.Failed(accessToken, "The Twitch channel could not be found.")
+                ? ChannelReadResult.Failed(accessToken, "Couldn't find your Twitch channel. Check your sign-in.")
                 : ChannelReadResult.Success(channel, accessToken, refreshUsed: false);
         }
         catch (TwitchHttpException exception) when (exception.IsUnauthorized && allowRefresh)
@@ -302,14 +359,14 @@ public sealed class CategoryUpdateCoordinator
             {
                 refreshed = await _refreshAccessToken(accessToken, cancellationToken);
             }
-            catch (TwitchTransportException transportException)
+            catch (TwitchTransportException)
             {
-                return ChannelReadResult.Failed(accessToken, $"Token refresh failed: {transportException.Message}");
+                return ChannelReadResult.Failed(accessToken, "Couldn't renew your Twitch sign-in. Check your connection and try again.");
             }
             catch (TwitchHttpException refreshException)
             {
                 return refreshException.IsTransient
-                    ? ChannelReadResult.Failed(accessToken, $"Token refresh failed: {Describe(refreshException)}")
+                    ? ChannelReadResult.Failed(accessToken, "Couldn't renew your Twitch sign-in. Try again later.", refreshException.RetryAfter)
                     : ChannelReadResult.Unauthorized(accessToken);
             }
 
@@ -322,33 +379,33 @@ public sealed class CategoryUpdateCoordinator
             {
                 var channel = await _reader.GetChannelAsync(refreshed, broadcasterId, cancellationToken);
                 return channel is null
-                    ? ChannelReadResult.Failed(refreshed, "The Twitch channel could not be found after refresh.")
+                    ? ChannelReadResult.Failed(refreshed, "Couldn't find your Twitch channel. Check your sign-in.")
                     : ChannelReadResult.Success(channel, refreshed, refreshUsed: true);
             }
             catch (TwitchHttpException secondException) when (secondException.IsUnauthorized)
             {
                 return ChannelReadResult.Unauthorized(refreshed);
             }
-            catch (TwitchTransportException transportException)
+            catch (TwitchTransportException)
             {
-                return ChannelReadResult.Failed(refreshed, transportException.Message);
+                return ChannelReadResult.Failed(refreshed, "Couldn't reach Twitch to check your channel.");
             }
             catch (TwitchHttpException readException)
             {
-                return ChannelReadResult.Failed(refreshed, Describe(readException));
+                return ChannelReadResult.Failed(refreshed, Describe(readException), readException.RetryAfter);
             }
         }
         catch (TwitchHttpException exception) when (exception.IsUnauthorized)
         {
             return ChannelReadResult.Unauthorized(accessToken);
         }
-        catch (TwitchTransportException exception)
+        catch (TwitchTransportException)
         {
-            return ChannelReadResult.Failed(accessToken, exception.Message);
+                return ChannelReadResult.Failed(accessToken, "Couldn't reach Twitch to check your channel.");
         }
         catch (TwitchHttpException exception)
         {
-            return ChannelReadResult.Failed(accessToken, Describe(exception));
+            return ChannelReadResult.Failed(accessToken, Describe(exception), exception.RetryAfter);
         }
     }
 
@@ -366,7 +423,7 @@ public sealed class CategoryUpdateCoordinator
                 var channel = await _reader.GetChannelAsync(accessToken, broadcasterId, cancellationToken);
                 if (channel is null)
                 {
-                    return ConfirmationResult.Failed("The Twitch channel could not be read back.");
+                    return ConfirmationResult.Failed("Couldn't check the category on Twitch.");
                 }
 
                 if (string.Equals(channel.GameId, desiredCategoryId, StringComparison.Ordinal))
@@ -388,7 +445,7 @@ public sealed class CategoryUpdateCoordinator
             {
                 return ConfirmationResult.Unauthorized();
             }
-            catch (TwitchTransportException exception)
+            catch (TwitchTransportException)
             {
                 if (attempt + 1 < MaxReadbackAttempts)
                 {
@@ -396,7 +453,7 @@ public sealed class CategoryUpdateCoordinator
                     continue;
                 }
 
-                return ConfirmationResult.Failed(exception.Message);
+                return ConfirmationResult.Failed("Couldn't reach Twitch to check the category.");
             }
             catch (TwitchHttpException exception) when (exception.StatusCode is 400 or 404)
             {
@@ -404,24 +461,24 @@ public sealed class CategoryUpdateCoordinator
             }
             catch (TwitchHttpException exception)
             {
-                if (exception.IsTransient && attempt + 1 < MaxReadbackAttempts)
+                if (exception.IsRateLimited)
                 {
-                    await DelayBeforeRetryAsync(exception.RetryAfter, cancellationToken);
-                    continue;
+                    return ConfirmationResult.Failed(
+                        Describe(exception), exception.RetryAfter ?? TimeSpan.FromSeconds(30));
                 }
 
                 return ConfirmationResult.Failed(Describe(exception));
             }
         }
 
-        return ConfirmationResult.Failed("The category update could not be confirmed by readback.");
+        return ConfirmationResult.Failed("Couldn't confirm the category change on Twitch.");
     }
 
     private static UpdateResult? MapHttpFailure(UpdateRequest request, TwitchHttpException exception, int attempt)
     {
         if (exception.IsUnauthorized || exception.IsForbidden)
         {
-            return AuthorizationFailure(request, $"Authorization failed: {Describe(exception)}", attempt);
+            return AuthorizationFailure(request, "Your Twitch sign-in no longer allows category changes. Sign in again.", attempt);
         }
 
         if (exception.StatusCode is 400 or 404)
@@ -431,23 +488,21 @@ public sealed class CategoryUpdateCoordinator
                 request.CategoryId,
                 null,
                 attempt,
-                $"The selected Twitch category was rejected: {Describe(exception)}");
+                "Twitch didn't accept this category. Choose it again in the rule.");
         }
 
         return exception.IsTransient
             ? null
-            : Failed(request, $"The Twitch update failed: {Describe(exception)}");
+            : Failed(request, $"Twitch couldn't update the category. {Describe(exception)}");
     }
 
-    private static async Task DelayBeforeRetryAsync(TimeSpan? retryAfter, CancellationToken cancellationToken)
+    private void ScheduleRetry(TimeSpan requestedDelay)
     {
-        var delay = retryAfter is { } requested
-            ? requested
-            : TimeSpan.FromMilliseconds(100);
-        delay = delay < TimeSpan.Zero ? TimeSpan.Zero : TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds, 30_000));
-        if (delay > TimeSpan.Zero)
+        var delay = requestedDelay < TimeSpan.Zero ? TimeSpan.Zero : requestedDelay;
+        var retryAt = _timeProvider.GetUtcNow() + delay;
+        if (_retryNotBeforeUtc is null || retryAt > _retryNotBeforeUtc)
         {
-            await Task.Delay(delay, cancellationToken);
+            _retryNotBeforeUtc = retryAt;
         }
     }
 
@@ -475,7 +530,8 @@ public sealed class CategoryUpdateCoordinator
         TwitchChannel? Channel,
         string AccessToken,
         bool RefreshUsed,
-        string? Error)
+        string? Error,
+        TimeSpan? RetryAfter = null)
     {
         public static ChannelReadResult Success(TwitchChannel channel, string token, bool refreshUsed) =>
             new(ChannelReadStatus.Success, channel, token, refreshUsed, null);
@@ -483,8 +539,8 @@ public sealed class CategoryUpdateCoordinator
         public static ChannelReadResult Unauthorized(string token) =>
             new(ChannelReadStatus.Unauthorized, null, token, false, null);
 
-        public static ChannelReadResult Failed(string token, string error) =>
-            new(ChannelReadStatus.Failed, null, token, false, error);
+        public static ChannelReadResult Failed(string token, string error, TimeSpan? retryAfter = null) =>
+            new(ChannelReadStatus.Failed, null, token, false, error, retryAfter);
     }
 
     private enum ConfirmationStatus
@@ -499,7 +555,8 @@ public sealed class CategoryUpdateCoordinator
     private sealed record ConfirmationResult(
         ConfirmationStatus Status,
         string? CategoryId,
-        string? Error)
+        string? Error,
+        TimeSpan? RetryAfter = null)
     {
         public static ConfirmationResult Confirmed(string categoryId) => new(ConfirmationStatus.Confirmed, categoryId, null);
 
@@ -509,7 +566,8 @@ public sealed class CategoryUpdateCoordinator
 
         public static ConfirmationResult InvalidMapping(string error) => new(ConfirmationStatus.InvalidMapping, null, error);
 
-        public static ConfirmationResult Failed(string error) => new(ConfirmationStatus.Failed, null, error);
+        public static ConfirmationResult Failed(string error, TimeSpan? retryAfter = null) =>
+            new(ConfirmationStatus.Failed, null, error, retryAfter);
     }
 
     private const int MaxAttempts = 3;

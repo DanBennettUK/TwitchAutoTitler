@@ -2,14 +2,15 @@
 
 A Windows companion for OBS that will keep Twitch's game category aligned with the selected game, with exclusions, priorities and manual controls.
 
-**Status:** M1 deterministic engine and the Windows companion foundation are implemented and fixture-tested. Automation writes are disabled by default; live OBS/Twitch acceptance remains pending.
+**Status (22 September 2026):** The 22 September safety, recovery, preview and control review actions are implemented in the current working tree. Build, regression, and package evidence is tracked in [CURRENTSTATUS.md](CURRENTSTATUS.md) and [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md); live OBS/Twitch acceptance and release checks remain open.
 
 - [Approved plan](docs/PLAN.md)
 - [Acceptance record](docs/ACCEPTANCE.md)
 - [Read-only Windows probe](tools/M0Probe/README.md)
 - [M0 feasibility record](docs/FEASIBILITY.md)
+- [22 September review plan and implementation status](docs/REVIEW-PLAN-2026-09-22.md)
 
-The app is wired for Twitch OAuth, OBS WebSocket observation, Windows process observation and guarded category updates. It performs no Twitch request until a public Client ID is configured and the user signs in. Category writes also require the explicit automation enable switch plus every OBS, live-channel, freshness, mapping and manual-hold gate.
+The app supports a local preview before Twitch setup and makes no Twitch requests until a public Client ID is configured. After setup, it can restore a stored session or start device-code sign-in. Category writes also require the explicit automation enable switch plus every OBS, live-channel, freshness, mapping and manual-hold gate.
 
 ## Development prerequisites
 

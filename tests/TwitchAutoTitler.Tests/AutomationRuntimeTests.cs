@@ -25,7 +25,6 @@ public sealed class AutomationRuntimeTests
     [Fact]
     public async Task RecommendChangeExecutesWriteAndRecordsAutomaticChange()
     {
-        // The fake server applies the write: readback after the write reports "1".
         var twitch = new FakeTwitchProvider(currentCategoryId: "old") { PostWriteCategoryId = "1" };
         var runtime = CreateRuntime(twitch, out var writer, out var time);
         var rules = Rules(Mapping("game-a", "A", "1"));
@@ -52,7 +51,6 @@ public sealed class AutomationRuntimeTests
     [Fact]
     public async Task ConfirmedWriteStartsCooldownForNextTick()
     {
-        // The fake server applies the write: readback after the write reports "1".
         var twitch = new FakeTwitchProvider(currentCategoryId: "old") { PostWriteCategoryId = "1" };
         var processProvider = new FakeProcessProvider();
         var writer = new FakeCategoryWriter();
@@ -69,8 +67,6 @@ public sealed class AutomationRuntimeTests
         var confirmed = await runtime.TickAsync(rules, pending.State, "access", "42");
         Assert.Equal(UpdateOutcome.Confirmed, confirmed.Update!.Outcome);
 
-        // Game B (higher priority) launches after the write: it now wins and wants
-        // category "2", so the next tick must be blocked by the cooldown, not skipped.
         processProvider.IncludeGameB = true;
         time.SetUtcNow(Start.AddSeconds(16));
         var second = await runtime.TickAsync(rules, confirmed.State, "access", "42");
@@ -115,8 +111,6 @@ public sealed class AutomationRuntimeTests
         Assert.Equal(DecisionKind.Blocked, result.Evaluation.Decision.Kind);
         Assert.Null(result.Update);
         Assert.Equal(0, writer.WriteCount);
-        // The in-flight marker is preserved so the engine's external-change
-        // detection does not misread our own write as a manual edit.
         Assert.True(result.State.OwnWriteInFlight);
     }
 
@@ -158,6 +152,49 @@ public sealed class AutomationRuntimeTests
     }
 
     [Fact]
+    public async Task FreshLiveCheckStopsWriteWhenChannelWentOffline()
+    {
+        var twitch = new FakeTwitchProvider("old") { FreshIsLive = false };
+        var runtime = CreateRuntime(twitch, out var writer, out var time);
+        var rules = Rules(Mapping("game-a", "A", "1"));
+        var pending = await runtime.TickAsync(rules,
+            DecisionState.Empty with { LastObservedCategoryId = "old" }, "access", "42");
+        time.SetUtcNow(Start.AddSeconds(15));
+
+        var result = await runtime.TickAsync(rules, pending.State, "access", "42");
+
+        Assert.Equal(DecisionKind.RecommendChange, result.Evaluation.Decision.Kind);
+        Assert.Equal(UpdateOutcome.SkippedDecisionChanged, result.Update?.Outcome);
+        Assert.Equal(1, twitch.FreshObservationCount);
+        Assert.Equal(0, writer.WriteCount);
+    }
+
+    [Fact]
+    public async Task RevalidationRejectsReplacementProcessInstance()
+    {
+        var twitch = new FakeTwitchProvider("old");
+        var process = new RacingProcessProvider();
+        var writer = new FakeCategoryWriter();
+        var time = new FakeTimeProvider(Start);
+        writer.Observer = twitch;
+        var runtime = new AutomationRuntime(
+            process, new FakeObsProvider(), twitch,
+            new CategoryUpdateCoordinator(twitch, writer, RefreshNever, time), time);
+        var rules = Rules(Mapping("game-a", "A", "1"));
+        var pending = await runtime.TickAsync(rules,
+            DecisionState.Empty with { LastObservedCategoryId = "old" }, "access", "42");
+        process.ReplaceInstanceOnObservation = 3;
+        time.SetUtcNow(Start.AddSeconds(15));
+
+        var result = await runtime.TickAsync(rules, pending.State, "access", "42");
+
+        Assert.Equal(DecisionKind.RecommendChange, result.Evaluation.Decision.Kind);
+        Assert.Equal(UpdateOutcome.SkippedDecisionChanged, result.Update?.Outcome);
+        Assert.Equal(1, twitch.FreshObservationCount);
+        Assert.Equal(0, writer.WriteCount);
+    }
+
+    [Fact]
     public async Task CoordinatorExceptionClearsInFlightAndBlocks()
     {
         var twitch = new FakeTwitchProvider(currentCategoryId: "old");
@@ -183,8 +220,6 @@ public sealed class AutomationRuntimeTests
     {
         writer = new FakeCategoryWriter();
         time = new FakeTimeProvider(Start);
-        // Writes must be visible to the fake Twitch provider so the coordinator's
-        // readback observes the new category, like a real server would.
         writer.Observer = twitch;
         return new AutomationRuntime(
             new FakeProcessProvider(),
@@ -221,11 +256,9 @@ public sealed class AutomationRuntimeTests
 
     private sealed class FakeProcessProvider : IProcessObservationProvider
     {
-        // A stable instance key so the engine's pending candidate survives across ticks.
         private readonly ProcessInstanceKey _instance = new("game-a", 10, Start.AddSeconds(-1));
         private readonly ProcessInstanceKey _gameBInstance = new("game-b", 11, Start.AddSeconds(-1));
 
-        /// <summary>Simulates game B launching mid-test with a higher priority.</summary>
         public bool IncludeGameB { get; set; }
 
         public ValueTask<IReadOnlyList<ProcessObservation>> ObserveAsync(
@@ -253,7 +286,7 @@ public sealed class AutomationRuntimeTests
                 new[] { new ObsSceneObservation("Program", true, false, Array.Empty<ObsSourceObservation>()) }));
     }
 
-    private sealed class FakeTwitchProvider : ITwitchObservationProvider, ITwitchApiReader
+    private sealed class FakeTwitchProvider : ITwitchObservationProvider, ITwitchFreshObservationProvider, ITwitchApiReader
     {
         public FakeTwitchProvider(string currentCategoryId)
         {
@@ -262,7 +295,10 @@ public sealed class AutomationRuntimeTests
 
         public bool ThrowOnObserve { get; init; }
 
-        /// <summary>Category reported after the first write; simulates propagation or an external edit.</summary>
+        public bool FreshIsLive { get; init; } = true;
+
+        public int FreshObservationCount { get; private set; }
+
         public string? PostWriteCategoryId { get; init; }
 
         private bool WriteObserved { get; set; }
@@ -282,6 +318,14 @@ public sealed class AutomationRuntimeTests
                 : CurrentCategoryId;
             return ValueTask.FromResult(new TwitchObservation(
                 observedAtUtc, true, true, true, categoryId, "Category " + categoryId));
+        }
+
+        public ValueTask<TwitchObservation> ObserveFreshAsync(
+            DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default)
+        {
+            FreshObservationCount++;
+            return ValueTask.FromResult(new TwitchObservation(
+                observedAtUtc, true, true, FreshIsLive, CurrentCategoryId, "Category " + CurrentCategoryId));
         }
 
         public Task<TwitchChannel?> GetChannelAsync(
@@ -304,6 +348,24 @@ public sealed class AutomationRuntimeTests
             Task.FromResult<IReadOnlyList<TwitchCategory>>(Array.Empty<TwitchCategory>());
 
         public void MarkWritten() => WriteObserved = true;
+    }
+
+    private sealed class RacingProcessProvider : IProcessObservationProvider
+    {
+        private int _observationCount;
+
+        public int ReplaceInstanceOnObservation { get; set; } = int.MaxValue;
+
+        public ValueTask<IReadOnlyList<ProcessObservation>> ObserveAsync(
+            DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default)
+        {
+            _observationCount++;
+            var processId = _observationCount >= ReplaceInstanceOnObservation ? 99 : 10;
+            var process = new ProcessObservation(
+                new ProcessInstanceKey("game-a", processId, Start.AddSeconds(-1)),
+                observedAtUtc, true, true);
+            return ValueTask.FromResult<IReadOnlyList<ProcessObservation>>(new[] { process });
+        }
     }
 
     private sealed class FakeCategoryWriter : ITwitchCategoryWriter

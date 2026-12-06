@@ -49,7 +49,6 @@ public sealed class UpdateCoordinatorTests
                 return NoContent();
             }
 
-            // First readback still shows the old category (propagation), then the new one.
             return Channel(self.ReadCount >= 2 ? "509658" : "111");
         });
         var (reader, writer) = Clients(handler);
@@ -65,7 +64,7 @@ public sealed class UpdateCoordinatorTests
     }
 
     [Fact]
-    public async Task UnauthorizedWriteRefreshesOnceAndRetries()
+    public async Task UnauthorizedWriteRefreshesOnceAndRechecksEligibilityBeforeRetry()
     {
         var handler = new FakeHandler((request, self) =>
         {
@@ -79,8 +78,7 @@ public sealed class UpdateCoordinatorTests
                 return NoContent();
             }
 
-            // Preflight reads the old category; readback after a write sees the new one.
-            return Channel(self.WriteCount > 0 ? "509658" : "111");
+            return Channel(self.WriteCount > 1 ? "509658" : "111");
         });
         var (reader, writer) = Clients(handler);
         var refreshedTokens = 0;
@@ -90,12 +88,40 @@ public sealed class UpdateCoordinatorTests
             return Task.FromResult<string?>("fresh");
         });
 
+        var eligibilityChecks = 0;
         var result = await coordinator.ApplyAsync(
-            Request("509658"), "stale", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+            Request("509658"), "stale", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules(),
+            verifyEligibility: _ =>
+            {
+                eligibilityChecks++;
+                return Task.FromResult(true);
+            });
 
         Assert.Equal(UpdateOutcome.Confirmed, result.Outcome);
         Assert.Equal(1, refreshedTokens);
         Assert.Equal(2, handler.WriteCount);
+        Assert.Equal(2, eligibilityChecks);
+    }
+
+    [Fact]
+    public async Task EligibilityLossAfterUnauthorizedResponseStopsBeforeSecondWrite()
+    {
+        var handler = new FakeHandler((request, _) =>
+            request.Method == HttpMethod.Patch
+                ? Status(HttpStatusCode.Unauthorized)
+                : Channel("111"));
+        var (reader, writer) = Clients(handler);
+        var coordinator = new CategoryUpdateCoordinator(
+            reader, writer, (_, _) => Task.FromResult<string?>("fresh"));
+        var eligibilityChecks = 0;
+
+        var result = await coordinator.ApplyAsync(
+            Request("509658"), "stale", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules(),
+            verifyEligibility: _ => Task.FromResult(++eligibilityChecks == 1));
+
+        Assert.Equal(UpdateOutcome.SkippedDecisionChanged, result.Outcome);
+        Assert.Equal(2, eligibilityChecks);
+        Assert.Equal(1, handler.WriteCount);
     }
 
     [Fact]
@@ -149,16 +175,117 @@ public sealed class UpdateCoordinatorTests
     }
 
     [Fact]
-    public async Task RateLimitedWriteRetriesWithinBoundedAttempts()
+    public async Task RateLimitDeadlineIsRememberedAcrossApplyCalls()
     {
+        var clock = new SettableTime(DateTimeOffset.Parse("2026-09-22T10:00:00Z"));
+        var applied = false;
         var handler = new FakeHandler((request, self) =>
         {
             if (request.Method == HttpMethod.Patch)
             {
-                return self.WriteCount < 3 ? Status(HttpStatusCode.TooManyRequests) : NoContent();
+                if (!applied)
+                {
+                    applied = true;
+                    return Status(HttpStatusCode.TooManyRequests, TimeSpan.FromSeconds(60));
+                }
+
+                return NoContent();
             }
 
-            return Channel(self.WriteCount > 0 ? "509658" : "111");
+            return Channel(self.WriteCount > 1 ? "509658" : "111");
+        });
+        var (reader, writer) = Clients(handler, clock);
+        var coordinator = new CategoryUpdateCoordinator(reader, writer, RefreshNever, clock);
+
+        var first = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+        clock.SetUtcNow(clock.GetUtcNow().AddSeconds(30));
+        var earlyRetry = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+
+        Assert.Equal(UpdateOutcome.FailedRetryable, first.Outcome);
+        Assert.Equal(UpdateOutcome.FailedRetryable, earlyRetry.Outcome);
+        Assert.Equal(1, handler.WriteCount);
+        Assert.Equal(1, handler.ReadCount);
+
+        clock.SetUtcNow(clock.GetUtcNow().AddSeconds(30));
+        var result = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+
+        Assert.Equal(UpdateOutcome.Confirmed, result.Outcome);
+        Assert.Equal(2, handler.WriteCount);
+        Assert.Equal(1, result.Attempts);
+    }
+
+    [Fact]
+    public async Task ReadbackRateLimitDeadlineBlocksTheNextApplyCall()
+    {
+        var clock = new SettableTime(DateTimeOffset.Parse("2026-09-22T10:00:00Z"));
+        var handler = new FakeHandler((request, self) =>
+        {
+            if (request.Method == HttpMethod.Patch)
+            {
+                return NoContent();
+            }
+
+            return self.ReadCount == 2
+                ? Status(HttpStatusCode.TooManyRequests, TimeSpan.FromSeconds(60))
+                : Channel("111");
+        });
+        var (reader, writer) = Clients(handler, clock);
+        var coordinator = new CategoryUpdateCoordinator(reader, writer, RefreshNever, clock);
+
+        var first = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+        clock.SetUtcNow(clock.GetUtcNow().AddSeconds(30));
+        var blocked = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+
+        Assert.Equal(UpdateOutcome.FailedHoldRequired, first.Outcome);
+        Assert.Equal(UpdateOutcome.FailedRetryable, blocked.Outcome);
+        Assert.Equal(1, handler.WriteCount);
+        Assert.Equal(2, handler.ReadCount);
+    }
+
+    [Fact]
+    public async Task ServerErrorAfterExternalEditReadsBackAndEntersHold()
+    {
+        var categoryId = "111";
+        var handler = new FakeHandler((request, _) =>
+        {
+            if (request.Method == HttpMethod.Patch)
+            {
+                categoryId = "999";
+                return Status(HttpStatusCode.ServiceUnavailable);
+            }
+
+            return Channel(categoryId);
+        });
+        var (reader, writer) = Clients(handler);
+        var coordinator = new CategoryUpdateCoordinator(reader, writer, RefreshNever);
+
+        var result = await coordinator.ApplyAsync(
+            Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
+
+        Assert.Equal(UpdateOutcome.FailedHoldRequired, result.Outcome);
+        Assert.True(result.ManualHoldEntered);
+        Assert.Equal("999", result.ConfirmedCategoryId);
+        Assert.Equal(1, handler.WriteCount);
+    }
+
+    [Fact]
+    public async Task ServerErrorAfterSuccessfulChangeIsConfirmedWithoutDuplicateWrite()
+    {
+        var categoryId = "111";
+        var handler = new FakeHandler((request, _) =>
+        {
+            if (request.Method == HttpMethod.Patch)
+            {
+                categoryId = "509658";
+                return Status(HttpStatusCode.ServiceUnavailable);
+            }
+
+            return Channel(categoryId);
         });
         var (reader, writer) = Clients(handler);
         var coordinator = new CategoryUpdateCoordinator(reader, writer, RefreshNever);
@@ -167,8 +294,7 @@ public sealed class UpdateCoordinatorTests
             Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
 
         Assert.Equal(UpdateOutcome.Confirmed, result.Outcome);
-        Assert.Equal(3, handler.WriteCount);
-        Assert.Equal(3, result.Attempts);
+        Assert.Equal(1, handler.WriteCount);
     }
 
     [Fact]
@@ -178,7 +304,6 @@ public sealed class UpdateCoordinatorTests
         {
             if (request.Method == HttpMethod.Patch)
             {
-                // Simulate a timeout: the server applied the change but the client saw a failure.
                 throw new TwitchTransportException("simulated timeout", new TimeoutException());
             }
 
@@ -202,11 +327,9 @@ public sealed class UpdateCoordinatorTests
         {
             if (request.Method == HttpMethod.Patch)
             {
-                // Simulate a timeout: the write outcome is unknown to the caller.
                 throw new TwitchTransportException("simulated timeout", new TimeoutException());
             }
 
-            // The readback shows a category that is neither the old nor the desired one.
             return Channel(self.WriteCount > 0 ? "999" : "111");
         });
         var (reader, writer) = Clients(handler);
@@ -218,7 +341,6 @@ public sealed class UpdateCoordinatorTests
         Assert.Equal(UpdateOutcome.FailedHoldRequired, result.Outcome);
         Assert.True(result.ManualHoldEntered);
         Assert.Equal(1, handler.WriteCount);
-        // One preflight read plus one readback: a differing value stops immediately.
         Assert.Equal(2, handler.ReadCount);
     }
 
@@ -232,8 +354,6 @@ public sealed class UpdateCoordinatorTests
                 return NoContent();
             }
 
-            // The first read is the preflight baseline; an unrelated value on
-            // readback means the write raced an external editor.
             return Channel(self.ReadCount == 1 ? "111" : "999");
         });
         var (reader, writer) = Clients(handler);
@@ -290,8 +410,6 @@ public sealed class UpdateCoordinatorTests
         var first = coordinator.ApplyAsync(
             Request("509658"), "access", "42", new DecisionState(LastObservedCategoryId: "111"), ValidRules());
 
-        // The first call now holds the write gate and is blocked inside its write,
-        // so the second call deterministically observes a busy coordinator.
         await firstReadStarted.Task;
 
         var second = await coordinator.ApplyAsync(
@@ -318,9 +436,13 @@ public sealed class UpdateCoordinatorTests
         Assert.Equal(0, handler.ReadCount);
         Assert.Equal(0, handler.WriteCount);
     }
-    private static (TwitchApiClient Reader, TwitchApiClient Writer) Clients(FakeHandler handler) =>
-        (new TwitchApiClient(new HttpClient(handler), ApiOptions()),
-         new TwitchApiClient(new HttpClient(handler), ApiOptions()));
+    private static (TwitchApiClient Reader, TwitchApiClient Writer) Clients(
+        FakeHandler handler,
+        TimeProvider? timeProvider = null)
+    {
+        var client = new TwitchApiClient(new HttpClient(handler), ApiOptions(), timeProvider);
+        return (client, client);
+    }
 
     private static TwitchApiOptions ApiOptions() => new("client")
     {
@@ -350,6 +472,13 @@ public sealed class UpdateCoordinatorTests
     {
         Content = new StringContent("{\"error\":\"redacted\"}", Encoding.UTF8, "application/json")
     };
+
+    private static HttpResponseMessage Status(HttpStatusCode statusCode, TimeSpan retryAfter)
+    {
+        var response = Status(statusCode);
+        response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(retryAfter);
+        return response;
+    }
 
     private static HttpResponseMessage JsonResponse(string json) =>
         new(HttpStatusCode.OK)
@@ -383,5 +512,14 @@ public sealed class UpdateCoordinatorTests
 
             return responseFactory(request, this);
         }
+    }
+
+    private sealed class SettableTime(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void SetUtcNow(DateTimeOffset value) => _now = value;
     }
 }

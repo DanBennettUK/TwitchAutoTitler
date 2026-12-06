@@ -246,7 +246,6 @@ internal static class ObsWebSocketClient
         }
         catch (WebSocketException)
         {
-            // The snapshot is already complete; a peer closing first is harmless.
         }
 
         return new ObsSnapshot(rpcVersion, streaming, reconnecting, programSceneAvailable, studioMode);

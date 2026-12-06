@@ -139,7 +139,6 @@ internal static class WindowsObservationProbe
             }
             catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
             {
-                // The foreground process can exit while it is being sampled.
             }
 
             return new ForegroundObservation(processName, identity.ExecutableName, identity.StartTimeAvailable, identity.Status);
@@ -159,7 +158,6 @@ internal static class WindowsObservationProbe
         }
         catch (ArgumentException)
         {
-            // The fixture is optional on a constrained Windows environment.
         }
     }
 
@@ -206,7 +204,6 @@ internal static class WindowsObservationProbe
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
         {
-            // Access denial and a process exiting are expected observations.
         }
 
         return new ProcessIdentity(executableName, status, startTimeAvailable);

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -6,37 +7,41 @@ using TwitchAutoTitler.Core;
 
 namespace TwitchAutoTitler.App;
 
-/// <summary>
-/// The three M3 screens (Status, Games &amp; rules, Connections) as tabs, plus
-/// the device-code sign-in dialog. All Twitch calls go through the session;
-/// nothing here talks to the network directly.
-/// </summary>
 public partial class SettingsWindow : System.Windows.Window
 {
     private readonly CompositionRoot _composition;
     private readonly Action<AppRuntime>? _runtimeChanged;
+    private readonly Action<string>? _activitySink;
     private AppRuntime? _runtime;
     private readonly Queue<string> _activity = new();
+    private string? _lastActivityMessage;
     private AutomationRules? _editorRules;
     private string? _selectedMappingIdentity;
     private CancellationTokenSource? _categorySearchCancellation;
+    private bool _refreshingDetectedApps;
 
     public SettingsWindow(
         CompositionRoot composition,
         AppRuntime? runtime,
-        Action<AppRuntime>? runtimeChanged = null)
+        Action<AppRuntime>? runtimeChanged = null,
+        IEnumerable<string>? previousActivity = null,
+        Action<string>? activitySink = null)
     {
         _composition = composition ?? throw new ArgumentNullException(nameof(composition));
         _runtime = runtime;
         _runtimeChanged = runtimeChanged;
+        _activitySink = activitySink;
         InitializeComponent();
         RulesPathText.Text = _composition.RulesPath;
         ClientIdTextBox.Text = _composition.LoadClientId() ?? string.Empty;
         SetRuntimeControls(runtime);
         UpdateObsPasswordStatus();
+        foreach (var message in previousActivity ?? Array.Empty<string>())
+        {
+            PushActivity(message, notifySink: false);
+        }
     }
 
-    /// <summary>Adopts the runtime created after first-run Client ID setup.</summary>
     public void SetRuntime(AppRuntime runtime)
     {
         ArgumentNullException.ThrowIfNull(runtime);
@@ -45,8 +50,7 @@ public partial class SettingsWindow : System.Windows.Window
         ReportStatus("Client ID saved; the runtime is ready. Sign in with Twitch to connect.", warn: false);
     }
 
-    /// <summary>Called by the tray host when the session or a tick changes state.</summary>
-    public void ReportStatus(string message, bool warn)
+    public void ReportStatus(string message, bool warn, bool recordActivity = true)
     {
         Dispatcher.Invoke(() =>
         {
@@ -54,24 +58,47 @@ public partial class SettingsWindow : System.Windows.Window
             StatusLine.Foreground = warn
                 ? (System.Windows.Media.Brush)FindResource("WarnBrush")
                 : (System.Windows.Media.Brush)FindResource("MutedBrush");
-            PushActivity(message);
+            SetRuntimeControls(_runtime);
+            if (recordActivity)
+            {
+                PushActivity(message);
+            }
         });
     }
 
-    /// <summary>Updates the visible decision and provider state after each tick.</summary>
     public void ReportTick(RuntimeTickResult tick, AutomationRules? rules)
     {
         Dispatcher.Invoke(() =>
         {
-            DecisionText.Text = $"{tick.Evaluation.Decision.Kind} / {tick.Evaluation.Decision.Reason}: {tick.Evaluation.Decision.Explanation}";
-            TwitchStateText.Text = tick.Evaluation.Decision.Kind == DecisionKind.Blocked
-                ? "Provider gates are closed until the blocking condition clears."
-                : "Provider gates are currently open for evaluation.";
+            var decision = tick.Evaluation.Decision;
+            var countdown = decision.ReadyAtUtc is { } readyAt
+                ? $" Eligible in {Math.Max(0, (int)Math.Ceiling((readyAt - DateTimeOffset.UtcNow).TotalSeconds))}s (ready at {readyAt:HH:mm:ss} UTC)."
+                : string.Empty;
+            DecisionText.Text = $"{decision.Kind} / {decision.Reason}: {decision.Explanation}{countdown}";
+            TwitchStateText.Text = tick.Twitch is { } twitch
+                ? StatusText.ForTwitchObservation(twitch)
+                : "Twitch state is unavailable.";
+            ObsStateText.Text = tick.Obs is { } obs
+                ? $"OBS: {(obs.IsConnected ? "connected" : "disconnected")}; " +
+                  $"{(obs.IsStreaming ? "streaming" : "not streaming")}; " +
+                  $"program scene: {obs.ProgramSceneName ?? "unknown"}."
+                : "OBS state is unavailable.";
+            var currentCategory = tick.Twitch?.CurrentCategoryName ?? tick.Twitch?.CurrentCategoryId ?? "unknown";
+            var desiredCategory = tick.Evaluation.Decision.CategoryName ?? tick.Evaluation.Decision.CategoryId;
+            CategoryStateText.Text =
+                $"Current category: {currentCategory}. Candidate: {desiredCategory ?? "none"}. " +
+                $"{(tick.State.ManualHold ? "Manual hold is active. " : string.Empty)}" +
+                $"{(tick.IsPinned ? "A session-only pin is active. " : string.Empty)}" +
+                (tick.LastUpdate is { } update ? $"Last update: {update.Outcome} — {update.Explanation}" : string.Empty);
+            RefreshDetectedApps(tick.Processes);
             if (rules is not null)
             {
+                RefreshPinChoices(rules);
                 AutomationToggleButton.Content = rules.AutomationEnabled
                     ? "Disable automation"
                     : "Enable automation";
+                PauseToggleButton.Content = rules.Paused ? "Resume automation" : "Pause automation";
+                SetRuntimeControls(_runtime);
             }
         });
     }
@@ -98,6 +125,7 @@ public partial class SettingsWindow : System.Windows.Window
             MappingsListBox.ItemsSource = null;
             MappingsListBox.ItemsSource = rules.Mappings?.ToArray() ?? Array.Empty<GameMapping>();
             RulesSummaryText.Text = FormatRulesSummary(rules);
+            RefreshPinChoices(rules);
             RemoveMappingButton.IsEnabled = MappingsListBox.SelectedItem is GameMapping;
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException)
@@ -167,7 +195,7 @@ public partial class SettingsWindow : System.Windows.Window
     private async void SearchCategories_Click(object sender, RoutedEventArgs e)
     {
         var runtime = _runtime;
-        if (runtime?.Session.AccessToken is not { } accessToken)
+        if (runtime?.CanAuthenticate != true || runtime.Session.AccessToken is not { } accessToken)
         {
             PushActivity("Sign in with Twitch before searching categories.");
             return;
@@ -222,6 +250,113 @@ public partial class SettingsWindow : System.Windows.Window
         CategoryNameTextBox.Text = category.Name;
     }
 
+    private void RefreshDetectedApps(IReadOnlyList<ProcessObservation>? processes)
+    {
+        if (processes is null)
+        {
+            return;
+        }
+
+        var selectedIdentity = (DetectedAppsComboBox.SelectedItem as DetectedAppOption)?.Identity;
+        var apps = processes
+            .Where(process => process.IsRunning && process.Instance.IsValid)
+            .Select(process => process.Instance.ExecutableIdentity)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(identity => new DetectedAppOption(
+                identity,
+                Path.GetFileNameWithoutExtension(identity) is { Length: > 0 } name ? name : identity))
+            .OrderBy(app => app.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(app => app.Identity, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var currentApps = DetectedAppsComboBox.ItemsSource as IReadOnlyList<DetectedAppOption>;
+        if (currentApps is not null && currentApps.SequenceEqual(apps))
+        {
+            return;
+        }
+
+        _refreshingDetectedApps = true;
+        try
+        {
+            DetectedAppsComboBox.ItemsSource = apps;
+            DetectedAppsComboBox.SelectedItem = apps.FirstOrDefault(app =>
+                string.Equals(app.Identity, selectedIdentity, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            _refreshingDetectedApps = false;
+        }
+    }
+
+    private void RefreshPinChoices(AutomationRules? rules)
+    {
+        if (rules is null)
+        {
+            return;
+        }
+
+        var selectedId = (PinCategoryComboBox.SelectedItem as CategoryChoice)?.CategoryId ?? rules.Pin?.CategoryId;
+        var choices = (rules.Mappings ?? Array.Empty<GameMapping>())
+            .Where(mapping => mapping.Enabled && !string.IsNullOrWhiteSpace(mapping.CategoryId))
+            .Select(mapping => new CategoryChoice(mapping.CategoryId!, mapping.CategoryName ?? mapping.CategoryId!))
+            .Concat((rules.SceneRules ?? Array.Empty<SceneRule>())
+                .Where(rule => rule.Enabled && rule.Action == SceneRuleAction.ForceCategory &&
+                               !string.IsNullOrWhiteSpace(rule.CategoryId))
+                .Select(rule => new CategoryChoice(rule.CategoryId!, rule.CategoryName ?? rule.CategoryId!)))
+            .Concat(rules.Pin is { } pin
+                ? new[] { new CategoryChoice(pin.CategoryId, pin.CategoryName) }
+                : Array.Empty<CategoryChoice>())
+            .GroupBy(choice => choice.CategoryId, StringComparer.Ordinal)
+            .Select(group => group.First())
+            .OrderBy(choice => choice.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        PinCategoryComboBox.ItemsSource = choices;
+        PinCategoryComboBox.SelectedItem = choices.FirstOrDefault(choice =>
+            string.Equals(choice.CategoryId, selectedId, StringComparison.Ordinal));
+    }
+
+    private async void PinCategory_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runtime is null || PinCategoryComboBox.SelectedItem is not CategoryChoice category)
+        {
+            PushActivity("Choose a configured category before pinning it.");
+            return;
+        }
+
+        try
+        {
+            var rules = await _runtime.GetOrCreateLoop().SetPinnedCategoryAsync(category.CategoryId, category.DisplayName);
+            _editorRules = rules;
+            RefreshPinChoices(rules);
+            PushActivity($"Pinned {category.DisplayName} for this app session.");
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Pinning the category failed: {exception.Message}");
+        }
+    }
+
+    private async void ReleasePin_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runtime is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var rules = await _runtime.GetOrCreateLoop().ReleasePinAsync();
+            _editorRules = rules;
+            RefreshPinChoices(rules);
+            PushActivity("Released the session-only category pin; normal qualification starts fresh.");
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Releasing the category pin failed: {exception.Message}");
+        }
+    }
+
     private void Mapping_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (MappingsListBox.SelectedItem is not GameMapping mapping)
@@ -233,10 +368,32 @@ public partial class SettingsWindow : System.Windows.Window
         _selectedMappingIdentity = mapping.ExecutableIdentity;
         ExecutableIdentityTextBox.Text = mapping.ExecutableIdentity;
         MappingDisplayNameTextBox.Text = mapping.DisplayName;
+        MappingPriorityTextBox.Text = mapping.Priority.ToString(CultureInfo.InvariantCulture);
+        MappingEnabledCheckBox.IsChecked = mapping.Enabled;
         CategoryIdTextBox.Text = mapping.CategoryId ?? string.Empty;
         CategoryNameTextBox.Text = mapping.CategoryName ?? string.Empty;
         CategorySearchTextBox.Text = mapping.CategoryName ?? string.Empty;
         RemoveMappingButton.IsEnabled = true;
+    }
+
+    private void DetectedApp_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_refreshingDetectedApps || DetectedAppsComboBox.SelectedItem is not DetectedAppOption app)
+        {
+            return;
+        }
+
+        _selectedMappingIdentity = null;
+        MappingsListBox.SelectedItem = null;
+        ExecutableIdentityTextBox.Text = app.Identity;
+        MappingDisplayNameTextBox.Text = app.DisplayName;
+        RemoveMappingButton.IsEnabled = false;
+    }
+
+    private void NewMapping_Click(object sender, RoutedEventArgs e)
+    {
+        ClearMappingEditor();
+        DetectedAppsComboBox.SelectedItem = null;
     }
 
     private async void SaveMapping_Click(object sender, RoutedEventArgs e)
@@ -245,6 +402,13 @@ public partial class SettingsWindow : System.Windows.Window
         var displayName = MappingDisplayNameTextBox.Text.Trim();
         var categoryId = CategoryIdTextBox.Text.Trim();
         var categoryName = CategoryNameTextBox.Text.Trim();
+        if (!int.TryParse(MappingPriorityTextBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var priority) ||
+            priority is < -1000 or > 1000)
+        {
+            PushActivity("Priority must be a whole number from -1000 to 1000.");
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(identity) || string.IsNullOrWhiteSpace(displayName) ||
             string.IsNullOrWhiteSpace(categoryId) || string.IsNullOrWhiteSpace(categoryName))
         {
@@ -252,11 +416,29 @@ public partial class SettingsWindow : System.Windows.Window
             return;
         }
 
-        var mapping = new GameMapping(identity, displayName, categoryId, categoryName);
+        var mapping = new GameMapping(identity, displayName, categoryId, categoryName,
+            priority, MappingEnabledCheckBox.IsChecked == true);
         try
         {
             var selectedIdentity = _selectedMappingIdentity;
-            await PersistRulesEditAsync(rules => UpsertMapping(rules, mapping, selectedIdentity));
+            var currentRules = _editorRules ?? await LoadEditorRulesAsync();
+            if (!MappingRulesEditor.TryApply(
+                    currentRules, mapping, selectedIdentity, out _, out var collision))
+            {
+                PushActivity(MappingCollisionMessage(collision!));
+                return;
+            }
+
+            await PersistRulesEditAsync(rules =>
+            {
+                if (!MappingRulesEditor.TryApply(
+                        rules, mapping, selectedIdentity, out var updatedRules, out var latestCollision))
+                {
+                    throw new InvalidOperationException(MappingCollisionMessage(latestCollision!));
+                }
+
+                return updatedRules;
+            });
             await LoadRulesEditorAsync();
             ClearMappingEditor();
             PushActivity($"Saved the mapping for {displayName}.");
@@ -307,19 +489,8 @@ public partial class SettingsWindow : System.Windows.Window
         await new RuleConfigurationStore().SaveAsync(_composition.RulesPath, update(current));
     }
 
-    private static AutomationRules UpsertMapping(
-        AutomationRules rules,
-        GameMapping mapping,
-        string? selectedIdentity)
-    {
-        var mappings = (rules.Mappings ?? Array.Empty<GameMapping>())
-            .Where(candidate =>
-                !string.Equals(candidate.ExecutableIdentity, selectedIdentity, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(candidate.ExecutableIdentity, mapping.ExecutableIdentity, StringComparison.OrdinalIgnoreCase))
-            .Append(mapping)
-            .ToArray();
-        return rules with { Mappings = mappings };
-    }
+    private static string MappingCollisionMessage(GameMapping collision) =>
+        $"The identity already belongs to {collision.DisplayName}; select it to edit that mapping or choose another identity.";
 
     private void ClearMappingEditor()
     {
@@ -329,6 +500,8 @@ public partial class SettingsWindow : System.Windows.Window
         CategorySearchTextBox.Clear();
         CategoryIdTextBox.Clear();
         CategoryNameTextBox.Clear();
+        MappingPriorityTextBox.Text = "0";
+        MappingEnabledCheckBox.IsChecked = true;
         CategoryResultsListBox.SelectedItem = null;
         MappingsListBox.SelectedItem = null;
         RemoveMappingButton.IsEnabled = false;
@@ -381,7 +554,7 @@ public partial class SettingsWindow : System.Windows.Window
 
     private async void AutomationToggle_Click(object sender, RoutedEventArgs e)
     {
-        if (_runtime is null)
+        if (_runtime?.CanAuthenticate != true)
         {
             PushActivity("Save a Twitch Client ID before enabling automation.");
             return;
@@ -414,12 +587,38 @@ public partial class SettingsWindow : System.Windows.Window
         }
     }
 
-    private async void SignIn_Click(object sender, RoutedEventArgs e)
+    private async void PauseToggle_Click(object sender, RoutedEventArgs e)
     {
         if (_runtime is null)
         {
-            System.Windows.MessageBox.Show(this, "Set a Twitch Client ID first.", "TwitchAutoTitler",
-                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            return;
+        }
+
+        try
+        {
+            var loop = _runtime.GetOrCreateLoop();
+            if (loop.CurrentRules is null)
+            {
+                await loop.ReloadRulesAsync();
+            }
+
+            var paused = !(loop.CurrentRules?.Paused ?? false);
+            var rules = await loop.SetPausedAsync(paused);
+            PauseToggleButton.Content = rules.Paused ? "Resume automation" : "Pause automation";
+            PushActivity(rules.Paused ? "Automation paused." : "Automation resumed.");
+            ReportStatus(rules.Paused ? "Automation paused." : "Automation resumed.", warn: rules.Paused);
+        }
+        catch (Exception exception)
+        {
+            PushActivity($"Changing pause state failed: {exception.Message}");
+        }
+    }
+
+    private async void SignIn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runtime?.CanAuthenticate != true)
+        {
+            PushActivity("Save a Twitch Client ID before signing in.");
             return;
         }
 
@@ -429,6 +628,7 @@ public partial class SettingsWindow : System.Windows.Window
         dialog.Closed += closed;
         try
         {
+            SignInButton.IsEnabled = false;
             var connected = await _runtime.Session.SignInAsync(dialog.ShowUserCodeAsync, cancellation.Token);
             PushActivity(connected ? "Twitch sign-in completed." : "Twitch sign-in did not complete.");
         }
@@ -444,6 +644,7 @@ public partial class SettingsWindow : System.Windows.Window
         }
         finally
         {
+            SignInButton.IsEnabled = _runtime?.CanAuthenticate == true && !_runtime.Session.IsConnected;
             dialog.Closed -= closed;
             if (dialog.IsVisible)
             {
@@ -499,8 +700,14 @@ public partial class SettingsWindow : System.Windows.Window
         PushActivity("Rules reloaded from disk.");
         await LoadRulesEditorAsync();
     }
-    private void PushActivity(string message)
+    private void PushActivity(string message, bool notifySink = true)
     {
+        if (string.Equals(_lastActivityMessage, message, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastActivityMessage = message;
         _activity.Enqueue($"{DateTimeOffset.Now:HH:mm:ss}  {message}");
         while (_activity.Count > 200)
         {
@@ -509,29 +716,43 @@ public partial class SettingsWindow : System.Windows.Window
 
         ActivityList.ItemsSource = null;
         ActivityList.ItemsSource = _activity.Reverse().ToArray();
-        ActivityList.ScrollIntoView(ActivityList.Items[^1]);
+        ActivityList.ScrollIntoView(ActivityList.Items[0]);
+        if (notifySink)
+        {
+            _activitySink?.Invoke(message);
+        }
     }
 
     private void SetRuntimeControls(AppRuntime? runtime)
     {
-        var hasRuntime = runtime is not null;
-        ClientIdTextBox.IsEnabled = !hasRuntime;
-        SaveClientIdButton.IsEnabled = !hasRuntime;
-        AutomationToggleButton.IsEnabled = hasRuntime;
-        SearchCategoriesButton.IsEnabled = hasRuntime;
-        if (hasRuntime)
+        var canAuthenticate = runtime?.CanAuthenticate == true;
+        ClientIdTextBox.IsEnabled = !canAuthenticate;
+        SaveClientIdButton.IsEnabled = !canAuthenticate;
+        AutomationToggleButton.IsEnabled = canAuthenticate;
+        SearchCategoriesButton.IsEnabled = canAuthenticate && runtime!.Session.IsConnected;
+        SignInButton.IsEnabled = canAuthenticate && !runtime!.Session.IsConnected && !runtime.Session.IsSignInInProgress;
+        SignOutButton.IsEnabled = canAuthenticate && runtime!.Session.IsConnected;
+        if (runtime is not null)
         {
             var rules = runtime!.GetOrCreateLoop().CurrentRules;
-            AutomationToggleButton.Content = rules?.AutomationEnabled == true
-                ? "Disable automation"
-                : "Enable automation";
+            if (rules is not null)
+            {
+                AutomationToggleButton.Content = rules.AutomationEnabled
+                    ? "Disable automation"
+                    : "Enable automation";
+                PauseToggleButton.Content = rules.Paused ? "Resume automation" : "Pause automation";
+            }
         }
 
-        TwitchConnectionText.Text = hasRuntime
+        PauseToggleButton.IsEnabled = runtime is not null;
+
+        RefreshPinChoices(runtime?.GetOrCreateLoop().CurrentRules ?? _editorRules);
+
+        TwitchConnectionText.Text = canAuthenticate
             ? runtime!.Session.IsConnected
                 ? $"Connected as {runtime.Session.BroadcasterLogin ?? runtime.Session.BroadcasterId}."
                 : "Not connected. Use Sign in with Twitch to authorize this app."
-            : "Save a Twitch Client ID before signing in.";
+            : "Local preview is available. Save a Twitch Client ID before signing in or enabling writes.";
     }
 
     private void UpdateObsPasswordStatus()
@@ -548,3 +769,7 @@ public partial class SettingsWindow : System.Windows.Window
         base.OnClosed(e);
     }
 }
+
+internal sealed record DetectedAppOption(string Identity, string DisplayName);
+
+internal sealed record CategoryChoice(string CategoryId, string DisplayName);

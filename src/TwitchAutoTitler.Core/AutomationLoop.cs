@@ -2,12 +2,6 @@ using System.Text.Json;
 
 namespace TwitchAutoTitler.Core;
 
-/// <summary>
-/// Timer-driven host for the automation runtime. Loads rules from disk, runs
-/// ticks on a fixed interval, and raises an event with each tick result for the
-/// UI. Commands and ticks share one gate so a pause, reload or hold-clear cannot
-/// be overwritten by an in-flight result.
-/// </summary>
 public sealed class AutomationLoop : IAsyncDisposable
 {
     private readonly AutomationRuntime _runtime;
@@ -17,10 +11,14 @@ public sealed class AutomationLoop : IAsyncDisposable
     private readonly TimeProvider _timeProvider;
     private readonly TwitchSession _session;
     private readonly SemaphoreSlim _tickGate = new(1, 1);
+    private readonly object _tickCancellationSync = new();
+    private CancellationTokenSource? _activeTickCancellation;
+    private long _commandGeneration;
     private CancellationTokenSource? _cancellationTokenSource;
     private Task? _loopTask;
     private AutomationRules? _rules;
     private DecisionState _state = DecisionState.Empty;
+    private UpdateResult? _lastUpdateResult;
     private long _sessionGeneration = -1;
     private bool _disposed;
 
@@ -44,23 +42,20 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
-    /// <summary>Raised after each completed tick with the result and current rules.</summary>
     public event Action<RuntimeTickResult, AutomationRules?>? TickCompleted;
 
-    /// <summary>Raised when rules could not be loaded or validated.</summary>
     public event Action<string>? RulesError;
 
-    /// <summary>Raised when rules were recovered from the backup file.</summary>
     public event Action<string>? RulesRecovered;
 
     public bool IsRunning => _loopTask is not null && !_loopTask.IsCompleted;
 
     public AutomationRules? CurrentRules => _rules;
 
-    /// <summary>Reloads rules from disk; a pin is never restored from storage.</summary>
     public async Task ReloadRulesAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        CancelActiveTick();
         await _tickGate.WaitAsync(cancellationToken);
         try
         {
@@ -72,31 +67,43 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
-    /// <summary>Changes pause state in memory and on disk, invalidating pending work immediately.</summary>
     public async Task<AutomationRules> SetPausedAsync(bool paused, CancellationToken cancellationToken = default)
     {
-        return await UpdateRulesAsync(rules => rules with { Paused = paused }, cancellationToken);
+        try
+        {
+            return await UpdateRulesAsync(rules => rules with { Paused = paused }, cancellationToken);
+        }
+        catch when (paused)
+        {
+            await ApplyInMemoryStopAsync(rules => rules with { Paused = true });
+            throw;
+        }
     }
 
-    /// <summary>
-    /// Explicitly arms or disarms Twitch writes. Disarming is the default for a
-    /// new or recovered configuration and always drops pending work.
-    /// </summary>
     public async Task<AutomationRules> SetAutomationEnabledAsync(
         bool enabled,
         CancellationToken cancellationToken = default)
     {
-        return await UpdateRulesAsync(rules => rules with { AutomationEnabled = enabled }, cancellationToken);
-    }
-
-    /// <summary>Clears a manual hold and takes a fresh Twitch baseline next tick.</summary>
-    public async Task ClearManualHoldAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        await _tickGate.WaitAsync(cancellationToken);
         try
         {
-            _state = _state with { ManualHold = false, LastObservedCategoryId = null, Pending = null };
+            return await UpdateRulesAsync(rules => rules with { AutomationEnabled = enabled }, cancellationToken);
+        }
+        catch when (!enabled)
+        {
+            await ApplyInMemoryStopAsync(rules => rules with { AutomationEnabled = false });
+            throw;
+        }
+    }
+
+    private async Task ApplyInMemoryStopAsync(Func<AutomationRules, AutomationRules> stop)
+    {
+        CancelActiveTick();
+        await _tickGate.WaitAsync(CancellationToken.None);
+        try
+        {
+            var current = _rules ?? new AutomationRules();
+            _rules = stop(current);
+            _state = _state with { Pending = null };
         }
         finally
         {
@@ -104,18 +111,48 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
-    /// <summary>
-    /// Serializes sign-out with the current tick so no write can pass its final
-    /// eligibility check after the user has started disconnecting the account.
-    /// </summary>
+    public Task<AutomationRules> SetPinnedCategoryAsync(
+        string categoryId,
+        string categoryName,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(categoryId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(categoryName);
+        return UpdateRulesAsync(rules => rules with { Pin = new PinSelection(categoryId, categoryName) },
+            cancellationToken);
+    }
+
+    public Task<AutomationRules> ReleasePinAsync(CancellationToken cancellationToken = default) =>
+        UpdateRulesAsync(rules => rules with { Pin = null }, cancellationToken);
+
+    public async Task ClearManualHoldAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CancelActiveTick();
+        await _tickGate.WaitAsync(cancellationToken);
+        try
+        {
+            _runtime.InvalidateTwitchObservation();
+            _state = _state with { ManualHold = true, ResumePending = true, Pending = null };
+        }
+        finally
+        {
+            _tickGate.Release();
+        }
+    }
+
     public async Task SignOutAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        CancelActiveTick();
+        _session.CancelSignIn();
+        _session.CancelRestore();
         await _tickGate.WaitAsync(cancellationToken);
         try
         {
             await _session.SignOutAsync(cancellationToken);
             _state = DecisionState.Empty;
+            _lastUpdateResult = null;
         }
         finally
         {
@@ -175,36 +212,57 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
-    /// <summary>Runs one automation cycle; unexpected failures are surfaced, never thrown.</summary>
     public async Task TickOnceAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (!await _tickGate.WaitAsync(0, cancellationToken))
+        long commandGeneration;
+        lock (_tickCancellationSync)
         {
-            return; // A tick or command is still running; skip this cycle.
+            commandGeneration = _commandGeneration;
         }
 
+        if (!await _tickGate.WaitAsync(0, cancellationToken))
+        {
+            return;
+        }
+
+        CancellationTokenSource? tickCancellation = null;
         try
         {
+            lock (_tickCancellationSync)
+            {
+                if (commandGeneration != _commandGeneration)
+                {
+                    return;
+                }
+
+                tickCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                _activeTickCancellation = tickCancellation;
+            }
+
+            var tickToken = tickCancellation.Token;
             if (_rules is null)
             {
-                await ReloadRulesCoreAsync(cancellationToken);
+                await ReloadRulesCoreAsync(tickToken);
                 if (_rules is null)
                 {
                     return;
                 }
             }
 
-            if (!_session.IsConnected)
-            {
-                _state = DecisionState.Empty;
-                return;
-            }
-
             if (_sessionGeneration != _session.Generation)
             {
                 _state = DecisionState.Empty;
+                _lastUpdateResult = null;
                 _sessionGeneration = _session.Generation;
+            }
+
+            if (!_session.IsConnected)
+            {
+                var preview = await _runtime.PreviewAsync(_rules, _state, tickToken);
+                _state = preview.State;
+                PublishTick(preview);
+                return;
             }
 
             var accessToken = _session.AccessToken!;
@@ -214,47 +272,66 @@ public sealed class AutomationLoop : IAsyncDisposable
                 _state,
                 accessToken,
                 broadcasterId,
-                cancellationToken,
+                tickToken,
                 isCurrentSession: () =>
+                    IsCommandCurrent(commandGeneration) &&
                     _session.IsConnected &&
                     string.Equals(_session.AccessToken, accessToken, StringComparison.Ordinal) &&
                     string.Equals(_session.BroadcasterId, broadcasterId, StringComparison.Ordinal));
             _state = result.State;
-            TickCompleted?.Invoke(result, _rules);
+            PublishTick(result);
         }
         catch (OperationCanceledException)
         {
         }
-        catch (Exception exception)
+        catch (Exception)
         {
-            // The loop must survive any unexpected failure; the next tick retries.
             TickCompleted?.Invoke(
                 new RuntimeTickResult(
                     new DecisionEvaluation(
                         new CategoryDecision(
                             DecisionKind.Blocked, DecisionReason.TwitchUnavailable,
                             _timeProvider.GetUtcNow(), null, null, null, null,
-                            $"The automation loop failed unexpectedly: {exception.Message}"),
+                            "Category automation hit a problem. It will try again."),
                         _state,
                         Array.Empty<CandidatePreview>()),
                     null,
                     _state,
-                    "The automation loop failed unexpectedly."),
+                    "Category automation hit a problem. It will try again."),
                 _rules);
         }
         finally
         {
+            lock (_tickCancellationSync)
+            {
+                if (ReferenceEquals(_activeTickCancellation, tickCancellation))
+                {
+                    _activeTickCancellation = null;
+                }
+            }
+
+            tickCancellation?.Dispose();
             _tickGate.Release();
         }
     }
 
-    /// <summary>Applies and persists a validated rules edit under the tick gate.</summary>
+    private void PublishTick(RuntimeTickResult result)
+    {
+        if (result.Update is not null)
+        {
+            _lastUpdateResult = result.Update;
+        }
+
+        TickCompleted?.Invoke(result with { LastUpdate = _lastUpdateResult }, _rules);
+    }
+
     public async Task<AutomationRules> UpdateRulesAsync(
         Func<AutomationRules, AutomationRules> update,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(update);
         ObjectDisposedException.ThrowIf(_disposed, this);
+        CancelActiveTick();
         await _tickGate.WaitAsync(cancellationToken);
         try
         {
@@ -282,6 +359,42 @@ public sealed class AutomationLoop : IAsyncDisposable
         }
     }
 
+    public void CancelPendingObservation() => CancelActiveTick();
+
+    public async Task InvalidateObservationAsync(CancellationToken cancellationToken = default)
+    {
+        CancelActiveTick();
+        await _tickGate.WaitAsync(cancellationToken);
+        try { _state = _state with { Pending = null }; }
+        finally { _tickGate.Release(); }
+    }
+
+    private void CancelActiveTick()
+    {
+        CancellationTokenSource? activeTick;
+        lock (_tickCancellationSync)
+        {
+            _commandGeneration++;
+            activeTick = _activeTickCancellation;
+        }
+
+        try
+        {
+            activeTick?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private bool IsCommandCurrent(long generation)
+    {
+        lock (_tickCancellationSync)
+        {
+            return generation == _commandGeneration;
+        }
+    }
+
     private static bool CategoryConfigurationChanged(AutomationRules before, AutomationRules after) =>
         !SequenceEqual(before.Mappings, after.Mappings) ||
         !SequenceEqual(before.SceneRules, after.SceneRules) ||
@@ -302,20 +415,23 @@ public sealed class AutomationLoop : IAsyncDisposable
             _state = _state with { Pending = null, InvalidCategoryIds = null };
         }
         catch (Exception exception) when (
+            (exception is FileNotFoundException or DirectoryNotFoundException) &&
+            !File.Exists(_rulesPath) && !File.Exists($"{_rulesPath}.bak"))
+        {
+            _rules = new AutomationRules();
+            await _ruleStore.SaveAsync(_rulesPath, _rules, cancellationToken);
+            _state = _state with { Pending = null, InvalidCategoryIds = null };
+        }
+        catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
         {
             _rules = null;
-            RulesError?.Invoke($"Rules could not be loaded: {exception.Message}");
-            await TryRecoverFromBackupAsync(exception.Message, cancellationToken);
+            RulesError?.Invoke($"Couldn't open your saved rules. {exception.Message}");
+            await TryRecoverFromBackupAsync(cancellationToken);
         }
     }
 
-    /// <summary>
-    /// Attempts to restore the last known-good configuration from the `.bak`
-    /// file. Recovered rules are deliberately disarmed until the user reviews
-    /// them, because the backup may predate a safety-setting change.
-    /// </summary>
-    private async Task TryRecoverFromBackupAsync(string primaryError, CancellationToken cancellationToken)
+    private async Task TryRecoverFromBackupAsync(CancellationToken cancellationToken)
     {
         var backupPath = $"{_rulesPath}.bak";
         if (!File.Exists(backupPath))
@@ -331,12 +447,12 @@ public sealed class AutomationLoop : IAsyncDisposable
             };
             _state = _state with { Pending = null, InvalidCategoryIds = null };
             RulesRecovered?.Invoke(
-                $"Rules recovered from backup after the primary configuration failed ({primaryError}); automation remains disabled until reviewed.");
+                "Your saved rules were restored from a backup. Automation stays off until you review them.");
         }
         catch (Exception backupException) when (
             backupException is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
         {
-            RulesError?.Invoke($"Backup configuration also failed to load: {backupException.Message}");
+            RulesError?.Invoke($"Couldn't open your saved rules or the backup. {backupException.Message}");
         }
     }
 

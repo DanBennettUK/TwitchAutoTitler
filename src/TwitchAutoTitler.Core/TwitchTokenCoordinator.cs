@@ -1,10 +1,5 @@
 namespace TwitchAutoTitler.Core;
 
-/// <summary>
-/// Coordinates one explicit refresh and stores the replacement token set. A production
-/// implementation of ITwitchTokenStore must protect the token set with Windows DPAPI
-/// or an equivalent OS credential facility; this project does not provide plaintext storage.
-/// </summary>
 public sealed class TwitchTokenRefreshCoordinator
 {
     private readonly ITwitchOAuthClient _oauthClient;
@@ -17,11 +12,10 @@ public sealed class TwitchTokenRefreshCoordinator
         _tokenStore = tokenStore ?? throw new ArgumentNullException(nameof(tokenStore));
     }
 
-    public async Task<TwitchTokenSet?> RefreshStoredAsync(CancellationToken cancellationToken = default)
+    public async Task<TwitchTokenSet?> RefreshStoredAsync(
+        CancellationToken cancellationToken = default,
+        Func<TwitchTokenSet, CancellationToken, Task>? validateBeforeStore = null)
     {
-        // Capture the version observed by this caller. If another caller rotates the
-        // token while this call waits for the gate, return that replacement instead
-        // of issuing a second refresh request.
         var observed = await _tokenStore.LoadAsync(cancellationToken);
         if (observed is null)
         {
@@ -48,6 +42,11 @@ public sealed class TwitchTokenRefreshCoordinator
             if (string.IsNullOrWhiteSpace(replacement.RefreshToken))
             {
                 replacement = replacement with { RefreshToken = current.RefreshToken };
+            }
+
+            if (validateBeforeStore is not null)
+            {
+                await validateBeforeStore(replacement, cancellationToken);
             }
 
             await _tokenStore.SaveAsync(replacement, cancellationToken);

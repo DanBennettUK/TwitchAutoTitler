@@ -84,8 +84,13 @@ public sealed class TwitchSessionTests
 
         Assert.False(restored);
         Assert.False(session.IsConnected);
+        Assert.True(session.ShouldRetryRestore);
         Assert.Null(session.AccessToken);
         Assert.Equal("access", store.Current?.AccessToken);
+
+        Assert.True(await session.TryRestoreAsync());
+        Assert.True(session.IsConnected);
+        Assert.False(session.ShouldRetryRestore);
     }
 
     [Fact]
@@ -104,6 +109,126 @@ public sealed class TwitchSessionTests
         Assert.Null(session.AccessToken);
     }
 
+    [Fact]
+    public async Task RefreshValidatesReplacementAndKeepsSameAccountGeneration()
+    {
+        var oauth = new ScriptedOAuth { ValidationResult = Validation("access") };
+        oauth.RefreshResult = TokenSet("rotated-access", "rotated-refresh");
+        var store = new FakeStore { Current = TokenSet("access", "refresh") };
+        var session = CreateSession(oauth, store);
+        Assert.True(await session.TryRestoreAsync());
+        var generation = session.Generation;
+
+        var refreshed = await session.TryRefreshAsync();
+
+        Assert.True(refreshed);
+        Assert.Equal("rotated-access", session.AccessToken);
+        Assert.Equal("rotated-access", store.Current?.AccessToken);
+        Assert.Equal(generation, session.Generation);
+    }
+
+    [Fact]
+    public async Task RefreshRejectsDifferentAccountBeforeSavingReplacement()
+    {
+        var oauth = new ScriptedOAuth { ValidationResult = Validation("access") };
+        oauth.RefreshResult = TokenSet("other-account-access", "other-account-refresh");
+        oauth.ValidationResults.Enqueue(Validation("other-account-access", "99"));
+        var store = new FakeStore { Current = TokenSet("access", "refresh") };
+        var session = CreateSession(oauth, store);
+        Assert.True(await session.TryRestoreAsync());
+
+        var refreshed = await session.TryRefreshAsync();
+
+        Assert.False(refreshed);
+        Assert.False(session.IsConnected);
+        Assert.Equal("access", store.Current?.AccessToken);
+    }
+
+    [Fact]
+    public async Task TransientRefreshValidationFailureKeepsCurrentSessionAndStoredToken()
+    {
+        var oauth = new ScriptedOAuth { ValidationResult = Validation("access") };
+        oauth.RefreshResult = TokenSet("rotated-access", "rotated-refresh");
+        var store = new FakeStore { Current = TokenSet("access", "refresh") };
+        var session = CreateSession(oauth, store);
+        Assert.True(await session.TryRestoreAsync());
+        oauth.ValidationResults.Enqueue(new TwitchHttpException(503, "temporary", null));
+
+        await Assert.ThrowsAsync<TwitchHttpException>(() => session.TryRefreshAsync());
+
+        Assert.True(session.IsConnected);
+        Assert.Equal("access", session.AccessToken);
+        Assert.Equal("access", store.Current?.AccessToken);
+    }
+
+    [Fact]
+    public async Task SignOutCancelsAnOutstandingDeviceCodeFlow()
+    {
+        var delayStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oauth = new ScriptedOAuth
+        {
+            DeviceCode = new TwitchDeviceCode(
+                "device-code", "ABCD-EFGH", new Uri("https://www.twitch.tv/activate"), null, 600, 5)
+        };
+        oauth.ExchangeResults.Enqueue(new TwitchHttpException(400, "authorization_pending", null));
+        var store = new FakeStore();
+        var session = CreateSession(oauth, store, async (_, cancellationToken) =>
+        {
+            delayStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        });
+
+        var signIn = session.SignInAsync(_ => Task.CompletedTask);
+        await delayStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await session.SignOutAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => signIn);
+        Assert.False(session.IsConnected);
+        Assert.Null(store.Current);
+    }
+
+    [Fact]
+    public async Task ExplicitSignOutRemovesTheTokenSoRestoreCannotReconnectIt()
+    {
+        var oauth = new ScriptedOAuth { ValidationResult = Validation("access") };
+        var store = new FakeStore { Current = TokenSet("access", "refresh") };
+        var session = CreateSession(oauth, store);
+        Assert.True(await session.TryRestoreAsync());
+
+        await session.SignOutAsync();
+        var restored = await session.TryRestoreAsync();
+
+        Assert.False(restored);
+        Assert.False(session.IsConnected);
+        Assert.Null(store.Current);
+        Assert.False(session.ShouldRetryRestore);
+    }
+
+    [Fact]
+    public async Task SignOutCancelsAnInFlightStoredTokenRestore()
+    {
+        var validationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oauth = new ScriptedOAuth
+        {
+            ValidateHandler = async (_, cancellationToken) =>
+            {
+                validationStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return Validation("access");
+            }
+        };
+        var store = new FakeStore { Current = TokenSet("access", "refresh") };
+        var session = CreateSession(oauth, store);
+
+        var restore = session.TryRestoreAsync();
+        await validationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await session.SignOutAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => restore);
+        Assert.False(session.IsConnected);
+        Assert.Null(store.Current);
+    }
+
     private static TwitchSession CreateSession(
         ScriptedOAuth oauth,
         FakeStore store,
@@ -118,8 +243,8 @@ public sealed class TwitchSessionTests
             delayAsync);
     }
 
-    private static TwitchTokenValidation Validation(string token) =>
-        new("client", "42", "streamer", 3600, Scopes, Start);
+    private static TwitchTokenValidation Validation(string token, string userId = "42") =>
+        new("client", userId, "streamer", 3600, Scopes, Start);
 
     private static TwitchTokenSet TokenSet(string accessToken, string? refreshToken) =>
         new(accessToken, refreshToken, 3600, Scopes, Start);
@@ -143,6 +268,8 @@ public sealed class TwitchSessionTests
         public TwitchTokenSet? RefreshResult { get; set; }
 
         public Exception? RefreshException { get; set; }
+
+        public Func<string, CancellationToken, Task<TwitchTokenValidation>>? ValidateHandler { get; init; }
 
         public int ExchangeCount { get; private set; }
 
@@ -176,15 +303,20 @@ public sealed class TwitchSessionTests
                 : Task.FromResult(RefreshResult ?? throw new InvalidOperationException("No refresh result scripted."));
         }
 
-        public Task<TwitchTokenValidation> ValidateAsync(
+        public async Task<TwitchTokenValidation> ValidateAsync(
             string accessToken, CancellationToken cancellationToken = default)
         {
+            if (ValidateHandler is not null)
+            {
+                return await ValidateHandler(accessToken, cancellationToken);
+            }
+
             var next = ValidationResults.Count > 0
                 ? ValidationResults.Dequeue()
                 : ValidationResult ?? throw new InvalidOperationException("No validation result scripted.");
             return next is Exception exception
-                ? Task.FromException<TwitchTokenValidation>(exception)
-                : Task.FromResult((TwitchTokenValidation)next);
+                ? throw exception
+                : (TwitchTokenValidation)next;
         }
     }
 

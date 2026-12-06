@@ -6,19 +6,16 @@ using TwitchAutoTitler.Core;
 
 namespace TwitchAutoTitler.Infrastructure;
 
-/// <summary>
-/// OBS WebSocket v5 protocol adapter (PLAN.md §4 OBS provider): connects to the
-/// bundled obs-websocket interface, authenticates with the configured password,
-/// and reads streaming state, the current program scene, and scene source lists
-/// into the engine-facing <see cref="ObsObservation"/>. Read-only: this adapter
-/// never mutates OBS state.
-/// </summary>
 [SupportedOSPlatform("windows10.0.19041.0")]
 public sealed class ObsWebSocketClient : IAsyncDisposable
 {
-    /// <summary>The bundled OBS WebSocket protocol is the v5 product line; RPC is negotiated separately.</summary>
     public const int ObsWebSocketMajorVersion = 5;
     public const int RpcVersion = 1;
+    private const int HelloOpCode = 0;
+    private const int IdentifyOpCode = 1;
+    private const int IdentifiedOpCode = 2;
+    private const int RequestOpCode = 6;
+    private const int RequestResponseOpCode = 7;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(8);
 
     private readonly Uri _uri;
@@ -41,7 +38,6 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
 
     public bool IsConnected => _identified && _socket is { State: WebSocketState.Open };
 
-    /// <summary>Connects and authenticates. Throws ObsWebSocketException on failure.</summary>
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
         await DisconnectAsync();
@@ -52,18 +48,13 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
         {
             _socket = await _connectFactory(_uri, token);
             var hello = await ReceiveMessageAsync(token);
-            if (hello.Op != 0)
-                throw new ObsWebSocketException($"Expected Hello (op 0) but received op {hello.Op}.");
+            if (hello.Op != HelloOpCode)
+                throw new ObsWebSocketException($"Expected Hello (op {HelloOpCode}) but received op {hello.Op}.");
 
-            // Hello advertises the server's latest RPC version; request our supported version.
             if (GetInt(hello.Data, "rpcVersion") is not { } serverVersion || serverVersion < RpcVersion)
                 throw new ObsWebSocketException("OBS did not advertise a supported RPC version.");
 
-            var identify = new Dictionary<string, object?>
-            {
-                ["rpcVersion"] = RpcVersion,
-                ["eventSubscriptions"] = 0 // This client takes read-only snapshots.
-            };
+            string? authentication = null;
             if (hello.Data.TryGetProperty("authentication", out _))
             {
                 if (string.IsNullOrEmpty(_password))
@@ -72,12 +63,25 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
                 var salt = GetNestedString(hello.Data, "authentication", "salt");
                 if (string.IsNullOrEmpty(challenge) || string.IsNullOrEmpty(salt))
                     throw new ObsWebSocketException("OBS sent an invalid authentication challenge.");
-                identify["authentication"] = ComputeAuth(_password, salt, challenge);
+                authentication = ComputeAuth(_password, salt, challenge);
             }
 
-            await SendMessageAsync(1, identify, token);
+            await SendEnvelopeAsync(writer =>
+            {
+                writer.WriteNumber("op", IdentifyOpCode);
+                writer.WritePropertyName("d");
+                writer.WriteStartObject();
+                writer.WriteNumber("rpcVersion", RpcVersion);
+                writer.WriteNumber("eventSubscriptions", 0);
+                if (authentication is not null)
+                {
+                    writer.WriteString("authentication", authentication);
+                }
+
+                writer.WriteEndObject();
+            }, token);
             var identified = await ReceiveMessageAsync(token);
-            if (identified.Op != 2 || GetInt(identified.Data, "negotiatedRpcVersion") != RpcVersion)
+            if (identified.Op != IdentifiedOpCode || GetInt(identified.Data, "negotiatedRpcVersion") != RpcVersion)
                 throw new ObsWebSocketException("OBS did not identify this client with RPC version 1.");
             _identified = true;
         }
@@ -90,10 +94,6 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
         }
     }
 
-    /// <summary>
-    /// Reads the full OBS snapshot: streaming state, program/preview scenes and
-    /// the program scene's source list with capture hints.
-    /// </summary>
     public async Task<ObsObservation> ObserveAsync(
         DateTimeOffset observedAtUtc, CancellationToken cancellationToken = default)
     {
@@ -131,14 +131,11 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
             exception is ObsWebSocketException or WebSocketException or IOException or JsonException ||
             exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            // A failed poll degrades to a disconnected observation; the engine's
-            // availability gate then blocks writes until the next reconnect.
             await DisconnectAsync();
             return Disconnected(observedAtUtc);
         }
     }
 
-    /// <summary>Disconnects; safe to call when already disconnected.</summary>
     public async Task DisconnectAsync()
     {
         _identified = false;
@@ -197,34 +194,31 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
     }
 
     private async Task<JsonElement> CallAsync(
-        string requestType, JsonElement? requestData, CancellationToken cancellationToken)
+        string requestType, string? sceneName, CancellationToken cancellationToken)
     {
         var requestId = $"req-{Interlocked.Increment(ref _nextRequestId)}";
-        var data = new Dictionary<string, object?>
+        await SendEnvelopeAsync(writer =>
         {
-            ["requestType"] = requestType,
-            ["requestId"] = requestId,
-        };
-        if (requestData is { } payload)
-        {
-            data["requestData"] = payload;
-        }
+            writer.WriteNumber("op", RequestOpCode);
+            writer.WritePropertyName("d");
+            writer.WriteStartObject();
+            writer.WriteString("requestType", requestType);
+            writer.WriteString("requestId", requestId);
+            if (sceneName is not null)
+            {
+                writer.WritePropertyName("requestData");
+                writer.WriteStartObject();
+                writer.WriteString("sceneName", sceneName);
+                writer.WriteEndObject();
+            }
 
-        await _sendGate.WaitAsync(cancellationToken);
-        try
-        {
-            await SendRawAsync(6, data, cancellationToken);
-        }
-        finally
-        {
-            _sendGate.Release();
-        }
+            writer.WriteEndObject();
+        }, cancellationToken);
 
-        // Read until the matching response arrives; events (op 5) are skipped.
         while (true)
         {
             var message = await ReceiveMessageAsync(cancellationToken);
-            if (message.Op != 7)
+            if (message.Op != RequestResponseOpCode)
             {
                 continue;
             }
@@ -250,7 +244,8 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
                 return responseData.Clone();
             }
 
-            return JsonSerializer.SerializeToElement(new { });
+            using var empty = JsonDocument.Parse("{}");
+            return empty.RootElement.Clone();
         }
     }
 
@@ -276,8 +271,6 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
             var isProgram = string.Equals(name, programSceneName, StringComparison.Ordinal);
             var isPreview = string.Equals(name, previewSceneName, StringComparison.Ordinal);
             var sources = new List<ObsSourceObservation>();
-            // Only program/preview roots can affect this snapshot. Nested scenes are
-            // flattened per occurrence so a shared scene can be hidden on one path.
             if (isProgram || isPreview)
                 await VisitAsync(name, false, true, new HashSet<(string, bool)>(), sources);
 
@@ -302,8 +295,10 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
             {
                 if (!cache.TryGetValue(key, out var items))
                 {
-                    var response = await CallAsync(group ? "GetGroupSceneItemList" : "GetSceneItemList",
-                        JsonSerializer.SerializeToElement(new { sceneName = name }), cancellationToken);
+                    var response = await CallAsync(
+                        group ? "GetGroupSceneItemList" : "GetSceneItemList",
+                        name,
+                        cancellationToken);
                     if (response.ValueKind != JsonValueKind.Object ||
                         !response.TryGetProperty("sceneItems", out items) || items.ValueKind != JsonValueKind.Array)
                         throw new ObsWebSocketException("OBS omitted the scene items.");
@@ -328,10 +323,6 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
         }
     }
 
-    /// <summary>
-    /// Maps item visibility while leaving capture targets unverified. OBS source
-    /// names do not establish the identity of a hooked process.
-    /// </summary>
     private static ObsSourceObservation ParseSource(JsonElement rawSource, bool parentVisible)
     {
         var sourceName = GetString(rawSource, "sourceName");
@@ -344,8 +335,6 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
         var explicitCapture = inputKind is "game_capture" or "window_capture";
         var ambiguous = explicitCapture || inputKind is "dshow_input" or "display_capture" or "monitor_capture";
 
-        // A user-editable source name is not capture-target evidence. Keep capture
-        // inputs ambiguous until their target can be validated independently.
 
         return new ObsSourceObservation(
             sourceName,
@@ -418,32 +407,31 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
         }
     }
 
-    private async Task SendMessageAsync(
-        int op, Dictionary<string, object?> data, CancellationToken cancellationToken)
+    private async Task SendEnvelopeAsync(
+        Action<Utf8JsonWriter> writeProperties, CancellationToken cancellationToken)
     {
         await _sendGate.WaitAsync(cancellationToken);
         try
         {
-            await SendRawAsync(op, data, cancellationToken);
+            var socket = _socket ?? throw new ObsWebSocketException("The OBS socket is not connected.");
+            using var stream = new MemoryStream();
+            await using (var writer = new Utf8JsonWriter(stream))
+            {
+                writer.WriteStartObject();
+                writeProperties(writer);
+                writer.WriteEndObject();
+            }
+
+            await socket.SendAsync(
+                new ArraySegment<byte>(stream.GetBuffer(), 0, (int)stream.Length),
+                WebSocketMessageType.Text,
+                true,
+                cancellationToken);
         }
         finally
         {
             _sendGate.Release();
         }
-    }
-
-    private async Task SendRawAsync(
-        int op, Dictionary<string, object?> data, CancellationToken cancellationToken)
-    {
-        var socket = _socket ?? throw new ObsWebSocketException("The OBS socket is not connected.");
-        var envelope = JsonSerializer.Serialize(new Dictionary<string, object?>
-        {
-            ["op"] = op,
-            ["d"] = data,
-        });
-        var bytes = Encoding.UTF8.GetBytes(envelope);
-        await socket.SendAsync(
-            new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, cancellationToken);
     }
 
     private static string? GetString(JsonElement? element, string property) =>
@@ -488,7 +476,6 @@ public sealed class ObsWebSocketClient : IAsyncDisposable
     }
 }
 
-/// <summary>Protocol-level failure raised by the OBS WebSocket client.</summary>
 public sealed class ObsWebSocketException : Exception
 {
     public ObsWebSocketException(string message) : base(message)

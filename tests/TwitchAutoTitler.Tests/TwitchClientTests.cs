@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using TwitchAutoTitler.Core;
@@ -211,6 +212,118 @@ public sealed class TwitchClientTests
     }
 
     [Fact]
+    public async Task RateLimitRetryAfterDateIsConvertedToADuration()
+    {
+        var retryAt = DateTimeOffset.UtcNow.AddSeconds(20);
+        var handler = new FakeHttpHandler(_ =>
+        {
+            var response = JsonResponse("{}", HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new RetryConditionHeaderValue(retryAt);
+            return response;
+        });
+        var client = ApiClient(handler);
+
+        var exception = await Assert.ThrowsAsync<TwitchHttpException>(
+            () => client.SearchCategoriesAsync("token", "game"));
+
+        Assert.True(exception.IsRateLimited);
+        Assert.NotNull(exception.RetryAfter);
+        Assert.InRange(exception.RetryAfter!.Value, TimeSpan.FromSeconds(19), TimeSpan.FromSeconds(20));
+    }
+
+    [Fact]
+    public async Task RateLimitFromCategoryWriteBlocksAllApiReadsUntilReset()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 22, 12, 0, 0, TimeSpan.Zero));
+        var handler = new FakeHttpHandler(request =>
+        {
+            if (request.Method == HttpMethod.Patch)
+            {
+                var limited = JsonResponse("{}", HttpStatusCode.TooManyRequests);
+                limited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(60));
+                return limited;
+            }
+
+            return JsonResponse("{\"data\":[]}");
+        });
+        var client = new TwitchApiClient(new HttpClient(handler), new TwitchApiOptions("client")
+        {
+            BaseUri = new Uri("https://fake.test/helix/")
+        }, time);
+
+        var rateLimit = await Assert.ThrowsAsync<TwitchHttpException>(
+            () => client.UpdateCategoryAsync("token", "42", "7"));
+        Assert.Equal(TimeSpan.FromSeconds(60), rateLimit.RetryAfter);
+
+        time.Advance(TimeSpan.FromSeconds(30));
+        var deferredRead = await Assert.ThrowsAsync<TwitchHttpException>(
+            () => client.GetChannelAsync("token", "42"));
+        Assert.Equal(TimeSpan.FromSeconds(30), deferredRead.RetryAfter);
+        Assert.Equal(1, handler.CallCount);
+
+        time.Advance(TimeSpan.FromSeconds(30));
+        await client.GetChannelAsync("token", "42");
+        Assert.Equal(2, handler.CallCount);
+    }
+
+    [Fact]
+    public async Task PollRateLimitDefersUpdatePreflightUntilReset()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 9, 22, 12, 0, 0, TimeSpan.Zero));
+        var call = 0;
+        var categoryId = "111";
+        var handler = new FakeHttpHandler(request =>
+        {
+            call++;
+            if (call == 1)
+            {
+                var limited = JsonResponse("{}", HttpStatusCode.TooManyRequests);
+                limited.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(60));
+                return limited;
+            }
+
+            if (request.Method == HttpMethod.Patch)
+            {
+                categoryId = "509658";
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return JsonResponse($$"""{"data":[{"broadcaster_id":"42","broadcaster_login":"streamer","broadcaster_name":"Streamer","game_id":"{{categoryId}}","game_name":"Category","title":"Live","delay":0}]}""");
+        });
+        var api = new TwitchApiClient(new HttpClient(handler), new TwitchApiOptions("client")
+        {
+            BaseUri = new Uri("https://fake.test/helix/")
+        }, time);
+        var observation = new TwitchObservationAdapter(api, () => "token", () => "42", time);
+        var coordinator = new CategoryUpdateCoordinator(
+            api, api, (_, _) => Task.FromResult<string?>(null), time);
+
+        var unavailable = await observation.ObserveAsync(time.GetUtcNow());
+        Assert.False(unavailable.IsConnected);
+        Assert.Equal(1, handler.CallCount);
+
+        var request = new UpdateRequest(
+            "509658", "Game", "game.exe", DecisionReason.Foreground, "test");
+        var rules = new AutomationRules { AutomationEnabled = true };
+        var first = await coordinator.ApplyAsync(
+            request, "token", "42", new DecisionState(LastObservedCategoryId: "111"), rules);
+        time.Advance(TimeSpan.FromSeconds(30));
+        var earlyRetry = await coordinator.ApplyAsync(
+            request, "token", "42", new DecisionState(LastObservedCategoryId: "111"), rules);
+
+        Assert.Equal(UpdateOutcome.FailedRetryable, first.Outcome);
+        Assert.Equal(UpdateOutcome.FailedRetryable, earlyRetry.Outcome);
+        Assert.Equal(1, handler.CallCount);
+
+        time.Advance(TimeSpan.FromSeconds(30));
+        var afterReset = await coordinator.ApplyAsync(
+            request, "token", "42", new DecisionState(LastObservedCategoryId: "111"), rules);
+
+        Assert.Equal(UpdateOutcome.Confirmed, afterReset.Outcome);
+        Assert.Equal(4, handler.CallCount);
+    }
+
+    [Fact]
     public async Task CategorySearchParsesResultsAndSendsBearerHeaders()
     {
         var handler = new FakeHttpHandler(_ => JsonResponse("""
@@ -312,6 +425,38 @@ public sealed class TwitchClientTests
     }
 
     [Fact]
+    public async Task ResponseBodyReadUsesTheConfiguredRequestDeadline()
+    {
+        var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new StallingStream())
+        });
+        var client = ApiClient(handler, TimeSpan.FromMilliseconds(100));
+        var stopwatch = Stopwatch.StartNew();
+
+        var exception = await Assert.ThrowsAsync<TwitchTransportException>(
+            () => client.GetChannelAsync("access-token", "42"));
+
+        Assert.Contains("timed out", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task OversizedApiResponseIsRejectedBeforeJsonParsing()
+    {
+        var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(new byte[1024 * 1024 + 1])
+        });
+        var client = ApiClient(handler);
+
+        var exception = await Assert.ThrowsAsync<TwitchProtocolException>(
+            () => client.GetChannelAsync("access-token", "42"));
+
+        Assert.Contains("larger than the allowed limit", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task CategoryUpdateSendsOnlyGameId()
     {
         var handler = new FakeHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.NoContent));
@@ -328,11 +473,12 @@ public sealed class TwitchClientTests
         Assert.Equal("509658", property.Value.GetString());
     }
 
-    private static TwitchApiClient ApiClient(FakeHttpHandler handler)
+    private static TwitchApiClient ApiClient(FakeHttpHandler handler, TimeSpan? requestTimeout = null)
     {
         return new TwitchApiClient(new HttpClient(handler), new TwitchApiOptions("client")
         {
-            BaseUri = new Uri("https://fake.test/helix/")
+            BaseUri = new Uri("https://fake.test/helix/"),
+            RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(8)
         });
     }
 
@@ -377,6 +523,15 @@ public sealed class TwitchClientTests
 
             return _responseFactory(request);
         }
+    }
+
+    private sealed class FakeTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+
+        public void Advance(TimeSpan duration) => _now += duration;
+
+        public override DateTimeOffset GetUtcNow() => _now;
     }
 
     private sealed class FakeTokenStore(TwitchTokenSet? current) : ITwitchTokenStore
@@ -424,5 +579,42 @@ public sealed class TwitchClientTests
         }
 
         public Task<TwitchTokenValidation> ValidateAsync(string accessToken, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+
+    private sealed class StallingStream : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(
+            byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

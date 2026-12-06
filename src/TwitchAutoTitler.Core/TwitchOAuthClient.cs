@@ -51,7 +51,7 @@ public sealed class TwitchOAuthClient : ITwitchOAuthClient
                 ["scopes"] = string.Join(' ', scopeValues)
             })
         };
-        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken);
+        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken, _options.RequestTimeout);
         using var document = await TwitchHttp.ReadJsonAsync(response, cancellationToken);
         var root = document.RootElement;
         var deviceCode = TwitchHttp.RequiredString(root, "device_code");
@@ -132,7 +132,7 @@ public sealed class TwitchOAuthClient : ITwitchOAuthClient
         var value = TwitchHttp.RequireValue(accessToken, "access token");
         using var request = new HttpRequestMessage(HttpMethod.Get, _options.ValidateEndpoint);
         request.Headers.TryAddWithoutValidation("Authorization", $"OAuth {value}");
-        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken);
+        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken, _options.RequestTimeout);
         using var document = await TwitchHttp.ReadJsonAsync(response, cancellationToken);
         var root = document.RootElement;
         var clientId = TwitchHttp.RequiredString(root, "client_id");
@@ -160,7 +160,7 @@ public sealed class TwitchOAuthClient : ITwitchOAuthClient
         {
             Content = new FormUrlEncodedContent(values)
         };
-        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken);
+        using var response = await TwitchHttp.SendAsync(_httpClient, request, cancellationToken, _options.RequestTimeout);
         using var document = await TwitchHttp.ReadJsonAsync(response, cancellationToken);
         var root = document.RootElement;
         return new TwitchTokenSet(
