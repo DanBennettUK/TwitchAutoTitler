@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $TwitchClientId = "$TwitchClientId".Trim()
 if ($TwitchClientId.Length -gt 128 -or ($TwitchClientId -and $TwitchClientId -notmatch '^[A-Za-z0-9]+$')) {
-    throw 'The publisher Twitch Client ID must contain 1–128 ASCII letters or digits.'
+    throw 'The publisher Twitch Client ID must contain 1 to 128 ASCII letters or digits.'
 }
 $root = Split-Path $PSScriptRoot -Parent
 $dist = Join-Path $root 'dist'
@@ -21,7 +21,7 @@ Set-Content "$package/twitchautotitler/data/version.txt" $Version -Encoding asci
 $clientIdPath = "$package/twitchautotitler/data/client-id.txt"
 if ($TwitchClientId) { Set-Content -LiteralPath $clientIdPath -Value $TwitchClientId -Encoding ascii }
 elseif (Test-Path -LiteralPath $clientIdPath) { Remove-Item -LiteralPath $clientIdPath -Force }
-Copy-Item "$root/scripts/install.ps1" "$package/install.ps1" -Force
+Copy-Item "$root/install.ps1" "$package/install.ps1" -Force
 $files = @(Get-ChildItem $binary -File | Sort-Object Name)
 $manifest = @($files | ForEach-Object { '{0}  twitchautotitler/bin/64bit/{1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name })
 if (Test-Path -LiteralPath $clientIdPath) {

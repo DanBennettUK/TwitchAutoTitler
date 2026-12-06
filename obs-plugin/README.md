@@ -7,8 +7,8 @@ The plugin runs inside OBS. It doesn't need a companion app, a server, or a sepa
 ## Install and set up
 
 1. Close OBS and the TwitchAutoTitler companion app, if you use it.
-2. Extract `TwitchAutoTitler-OBS-0.2.0-windows-x64.zip`.
-3. Run `install.ps1` in PowerShell. It installs to `%ProgramData%/obs-studio/plugins/twitchautotitler`. If Windows blocks the install, reopen PowerShell as an administrator and run it again.
+2. Extract `TwitchAutoTitler-OBS-0.2.0-windows-x64.zip`, or build from source first with `./scripts/build.ps1`.
+3. Run `./install.ps1` in PowerShell. It installs to `%ProgramData%/obs-studio/plugins/twitchautotitler`. If Windows blocks the install, reopen PowerShell as an administrator and run it again.
 4. Open OBS, then choose **Docks > TwitchAutoTitler**.
 5. In **Settings**, select **Sign in with Twitch**. Open Twitch and enter the code shown in OBS. The plugin uses its publisher's Twitch app; you don't need to create an app or enter a Client ID.
 6. Open **Games**. Steam games appear automatically when opened if Twitch has a matching category (including common *Enhanced*, *Remastered*, or *Edition* suffixes). For games from other launchers or custom category overrides, select **Add…** or **Edit…**. Untick **Use** to ignore a game. Check the preview on the **Status** tab.
@@ -70,6 +70,7 @@ This creates fresh portable settings under `build/obs-smoke`, loads the plugin w
 - `../src/TwitchAutoTitler.Infrastructure/`: shared Windows process detection and encrypted storage.
 - `src/TwitchAutoTitler.Bridge/`: communication between the OBS dock and engine.
 - `tests/`: engine and plugin checks.
-- `scripts/`: setup, build, package, install and OBS smoke-check scripts.
+- `install.ps1`: installs the plugin from an extracted release zip or the latest local `dist/` build.
+- `scripts/`: setup, build, package, and OBS smoke-check scripts.
 
 See [ACCEPTANCE.md](ACCEPTANCE.md) for completed checks and work that still needs live-stream testing.
